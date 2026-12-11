@@ -6,5 +6,3 @@ freetype-py
 chaquopy-freetype
 qrcode
 Pillow
-pyzbar
-chaquopy-zbar

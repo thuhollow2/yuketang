@@ -1,8 +1,8 @@
 # Android APK 构建与发布
 
-APK 使用 Chaquopy 运行仓库中的 Python 程序。当前默认版本为 `0.1.2`，
-普通推送生成 `yuketang-helper-v0.1.2-debug.apk`；推送 `v0.1.2` 标签后，
-还会在签名配置完整时生成并发布 `yuketang-helper-v0.1.2.apk`。
+APK 使用 Chaquopy 运行仓库中的 Python 程序。当前默认版本为 `0.1.3`。
+推送到 `main` 会生成 `yuketang-helper-v0.1.3-debug.apk`。推送 `v0.1.3` 标签后，
+签名配置完整时会自动发布 `yuketang-helper-v0.1.3.apk`。
 
 ## GitHub 自动构建
 
@@ -14,28 +14,24 @@ APK 使用 Chaquopy 运行仓库中的 Python 程序。当前默认版本为 `0.
   自动生成 signed release APK 并附加到同名 GitHub Release。
 
 分支构建使用 `app/build.gradle` 中的默认版本。`versionCode` 按
-`X * 1000000 + Y * 1000 + Z` 生成，`0.1.2` 对应 `1002`，高于旧版的 `1`；
-`Y` 和 `Z` 的范围为 `0–999`。后续正式版本请递增标签，例如 `v0.1.3`，
-同时更新默认版本，让分支构建的版本也保持一致。
+`X * 1000000 + Y * 1000 + Z` 生成，`0.1.3` 对应 `1003`。
+`Y` 和 `Z` 的范围为 `0–999`。发布后续版本时，请同步递增标签和默认版本。
 
-### 发布 0.1.2
+### 发布 0.1.3
 
 在仓库根目录检查本次改动后，使用以下 PowerShell 命令提交并推送。
-下列列表覆盖本次 Android 设置、Python、示例配置及说明文档变更。
 
 ```powershell
 Set-Location E:\yuketang\public\yuketang
 git status --short
-git add .gitignore app/build.gradle app/src/main/java/cn/yuketang/runner/MainActivity.kt app/src/main/python/android_entry.py app/src/main/python/config.json .github/workflows/android-apk.yml ANDROID.md llm.py yuketang.py config.json README.md
+git add -A
 git diff --cached --stat
-git commit -m "Release Android v0.1.2"
-git push origin main
-git tag v0.1.2
-git push origin v0.1.2
+git commit -m "Release Android v0.1.3"
+git tag -a v0.1.3 -m "Release v0.1.3"
+git push --atomic origin main refs/tags/v0.1.3
 ```
 
-先完成提交，再打标签，使标签包含本次全部改动。若 `v0.1.2` 已存在，
-请使用下一个版本号并同步更新默认版本。
+上述命令将提交和版本标签一并推送。只发布分支更新时，运行 `git push origin main` 即可触发调试版构建。
 
 在 Actions 的构建记录中下载 `yuketang-debug-apk`；标签发布成功后，
 也可在 Releases 下载正式 APK，或下载构建记录中的 `yuketang-release-apk`。
@@ -64,14 +60,14 @@ git push origin v0.1.2
 `llm.py`、`draw.py` 和字体 `msyh.ttc`，再与 `app/src/main/python` 合并打包。
 因此，根目录 Python 代码提交后会进入新 APK；`README.md` 是仓库说明，无须打包。
 
-APK 的初始配置来自 `app/src/main/python/config.json` 空模板。
+APK 的初始配置来自 `app/src/main/python/config.json`，其中包含默认停用的自定义模型占位。
 根目录 `config.json` 和 `data` 不会打包到 APK。首次启动会在应用私有目录建立配置：
 
 `/data/data/cn.yuketang.runner/files/yuketang/config.json`
 
 用户在应用中配置账号；Cookie、二维码和课程文件存储在同目录的 `data` 子目录。
 
-0.1.2 的模型预设与根目录示例配置同步，包含 DeepSeek。新配置的模型超时默认
+模型预设包含 DeepSeek 和自定义 OpenAI 兼容接口。新配置的模型超时默认
 为 300 秒；覆盖安装时保留已保存的设置，旧配置如需改为 300 秒，可在“全局配置”中修改。
 新增或编辑账号、通知、模型时，点击弹窗外部不会关闭编辑。名单按班级名称填写，
 上课时间表不允许保存同名班级条目（名称首尾空白会忽略）。
@@ -84,7 +80,7 @@ APK 的初始配置来自 `app/src/main/python/config.json` 空模板。
 .\gradlew.bat :app:assembleDebug
 ```
 
-产物为 `app/build/outputs/apk/debug/yuketang-helper-v0.1.2-debug.apk`。
+产物为 `app/build/outputs/apk/debug/yuketang-helper-v0.1.3-debug.apk`。
 Linux/macOS 使用 `./gradlew :app:assembleDebug`。正式签名版还需设置
 `ANDROID_KEYSTORE_PATH`、`ANDROID_KEYSTORE_PASSWORD`、`ANDROID_KEY_ALIAS`、
 `ANDROID_KEY_PASSWORD` 环境变量，再运行 `:app:assembleRelease`。

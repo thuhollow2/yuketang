@@ -1,7 +1,7 @@
 # 安装
 
 <details>
-<summary>Android（<a href="https://github.com/thuhollow2/yuketang/releases/latest">可直接安装软件“雨课堂助手”</a>）</summary>
+<summary><code>Android</code>（<a href="https://github.com/thuhollow2/yuketang/releases/latest">可直接安装软件“雨课堂助手”</a>）</summary>
 
 ## 安装 Termux
 
@@ -29,7 +29,7 @@ cd /storage/emulated/0
 ```shell
 pkg update
 pkg upgrade -y
-pkg install -y python git libjpeg-turbo python-pillow dbus zbar
+pkg install -y python git libjpeg-turbo python-pillow dbus
 git clone https://github.com/thuhollow2/yuketang.git # 如需提前修改文件，可先自行fork
 cd yuketang
 pip install -r requirements.txt
@@ -56,7 +56,7 @@ pwd
 ```shell
 apk update
 apk upgrade
-apk add python3 py3-pip git py3-pillow zbar
+apk add python3 py3-pip git py3-pillow
 ln -sf /usr/bin/python3 /usr/bin/python
 git clone https://github.com/thuhollow2/yuketang.git # 如需提前修改文件，可先自行fork
 cd yuketang
@@ -73,7 +73,6 @@ pip install -r requirements.txt
 ```shell
 pip install -r requirements.txt
 ```
- - `pyzbar` 是对 **ZBar** 的 Python 封装，本身需要系统里有 **libzbar** 动态库；非 Windows 上必须先装 zbar 才能用，详情见 [pyzbar 安装说明](https://github.com/NaturalHistoryMuseum/pyzbar#installation)
 
 </details>
 
@@ -425,6 +424,17 @@ python main.py
                 "prompt": "You are a helpful assistant.",
                 "temperature": 0.2,
                 "score": 100
+            },
+            {
+                "name": "custom-compatible",
+                "enabled": false,
+                "type": "compatible",
+                "baseURL": "",
+                "apiKey": "",
+                "model": "",
+                "prompt": "You are a helpful assistant.",
+                "temperature": 0.2,
+                "score": 100
             }
         ],
         "threads": 5,
@@ -443,7 +453,7 @@ python main.py
 ---
 # 说明
 
- - 首次运行将下载、发送并在终端展示雨课堂登录二维码，微信扫码获取 cookie，有效期约两周；有效期少于两天时，每小时初将发送二维码提醒，请及时扫码更新，谨防失效后消息轰炸
+ - 首次运行时，程序根据雨课堂返回的登录链接在终端显示二维码，并将带用户名的二维码图片保存到 `data/qr/`，通过已配置的推送服务发送。用微信扫码即可获取 cookie，有效期约两周；有效期少于两天时，每小时初将发送二维码提醒，请及时扫码更新
 
  - 支持多用户配置，每个用户独立运行，互不影响
 
@@ -650,7 +660,8 @@ python main.py
 | --- | --- |
 | name | 服务名称（自定义，用于答案标识） |
 | enabled | 是否启用 |
-| type | 服务类型（openai、claude 等） |
+| type | 服务类型（openai、claude、compatible 等） |
+| baseURL | 仅 compatible：接口前缀，例如 `https://api.example.com/v1`，不含 `/chat/completions` |
 | model | 模型名称 |
 | prompt | 系统提示词 |
 | temperature | 采样温度，推荐取 `0 ~ 0.3`  |
@@ -660,6 +671,10 @@ python main.py
 
 可到各官网注册、充值获取填充
 
+自定义 OpenAI 兼容服务使用最后一项 `type: "compatible"`，默认停用。
+填写服务商或本地服务的接口前缀（例如 `https://api.example.com/v1`）和模型名后启用。程序会在前缀后追加 `/chat/completions`。需要鉴权时填写 `apiKey`，免鉴权的本地服务可留空。
+有 `long.jpg` 时会随题目发送图片，需要模型支持图片输入。没有该文件时只发送文本。APK 中也可在“模型配置”选择 `compatible` 并填写这些字段。
+
 #### 模型选用
 
  - 选用模型时应综合考虑响应速度、生成质量、使用限制、费用等因素
@@ -668,7 +683,7 @@ python main.py
 
  - 推荐使用 OpenAI、Claude、GLM 等主流模型
 
- - 使用非预置模型可能需要适配，可自行修改 `llm.py`
+ - OpenAI 兼容的非预置模型可使用 `compatible` 类型；其他接口协议可能需要适配 `llm.py`
 
 #### 答案选取
 
@@ -684,13 +699,13 @@ python main.py
 
 使用模型前务必测试效果，确保能正确处理题目并生成合理答案
 
-预置了 [PPT 文件夹](data/file/pro.yuketang.cn/lesson/1529274209982060032)，可用来测试各模型效果。直接运行 `llm.py` 观察输出即可
+[模型测试示例](data/file/pro.yuketang.cn/lesson/1529274209982060032)包含题目、课件 PDF 和模型使用的三张合成图。可直接运行 `llm.py` 测试已启用的模型。
 
 ```shell
 python llm.py
 ```
 
-若想测试其他课堂，可在使用程序签到该课堂、生成 PPT 文件夹后，修改 [PPT 路径](llm.py#L1271)
+若想测试其他课堂，可在程序生成该课堂的 PPT 文件夹后，修改 [llm.py](llm.py) 末尾测试入口中的 `folder`。
 
 </details>
 

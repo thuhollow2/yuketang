@@ -4,7 +4,7 @@ plugins {
     id "com.chaquo.python"
 }
 
-def defaultAppVersion = "0.1.2"
+def defaultAppVersion = "0.1.3"
 def envAppVersion = System.getenv("APP_VERSION")
 def resolvedAppVersion = envAppVersion ? envAppVersion.replaceFirst(/^v/, "") : defaultAppVersion
 if (!(resolvedAppVersion ==~ /\d+\.\d+\.\d+/)) {

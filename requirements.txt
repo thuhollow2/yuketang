@@ -1,4 +1,3 @@
-asyncio
 pypdf
 pytz
 requests
@@ -6,4 +5,3 @@ websockets
 freetype-py
 qrcode
 Pillow
-pyzbar

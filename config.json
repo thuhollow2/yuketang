@@ -332,6 +332,17 @@
                 "prompt": "You are a helpful assistant.",
                 "temperature": 0.2,
                 "score": 100
+            },
+            {
+                "name": "custom-compatible",
+                "enabled": false,
+                "type": "compatible",
+                "baseURL": "",
+                "apiKey": "",
+                "model": "",
+                "prompt": "You are a helpful assistant.",
+                "temperature": 0.2,
+                "score": 100
             }
         ],
         "threads": 5,

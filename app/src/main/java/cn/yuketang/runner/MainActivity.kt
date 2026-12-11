@@ -1354,8 +1354,9 @@ private fun ModelDialog(
     val initialModelType = initialModel?.optString("type", "openai") ?: "openai"
     var type by remember(initialModel?.toString()) { mutableStateOf(initialModelType) }
     var name by remember(initialModel?.toString()) { mutableStateOf(initialModel?.optString("name", defaultModelTemplate(initialModelType).optString("name")) ?: defaultModelTemplate(initialModelType).optString("name")) }
-    var enabled by remember(initialModel?.toString()) { mutableStateOf(initialModel?.optBoolean("enabled", true) ?: true) }
+    var enabled by remember(initialModel?.toString()) { mutableStateOf(initialModel?.optBoolean("enabled", initialModelType != "compatible") ?: (initialModelType != "compatible")) }
     var apiKey by remember(initialModel?.toString()) { mutableStateOf(initialModel?.optString("apiKey", "") ?: "") }
+    var baseURL by remember(initialModel?.toString()) { mutableStateOf(initialModel?.optString("baseURL", "") ?: "") }
     var model by remember(initialModel?.toString()) { mutableStateOf(initialModel?.optString("model", defaultModelTemplate(initialModelType).optString("model")) ?: defaultModelTemplate(initialModelType).optString("model")) }
     var prompt by remember(initialModel?.toString()) { mutableStateOf(initialModel?.optString("prompt", "You are a helpful assistant.") ?: "You are a helpful assistant.") }
     var temperature by remember(initialModel?.toString()) { mutableStateOf((initialModel?.optDouble("temperature") ?: defaultModelTemplate(initialModelType).optDouble("temperature", 1.0)).toString()) }
@@ -1373,6 +1374,7 @@ private fun ModelDialog(
         temperature = t.optDouble("temperature", 1.0).toString()
         score = t.optInt("score", 100).toString()
         prompt = t.optString("prompt", "You are a helpful assistant.")
+        if (newType == "compatible" && type != newType) enabled = false
         type = newType
     }
 
@@ -1392,6 +1394,7 @@ private fun ModelDialog(
                 "cloudflare" -> obj.put("accountId", accountId).put("apiToken", apiToken)
                 "modelscope" -> obj.put("accessToken", accessToken)
                 "sensecore" -> obj.put("accessKeyId", accessKeyId).put("accessKeySecret", accessKeySecret)
+                "compatible" -> obj.put("baseURL", baseURL.trim()).put("apiKey", apiKey)
                 else -> obj.put("apiKey", apiKey)
             }
             onConfirm(obj)
@@ -1412,6 +1415,11 @@ private fun ModelDialog(
             "sensecore" -> {
                 FormField("accessKeyId", accessKeyId) { accessKeyId = it }
                 FormField("accessKeySecret", accessKeySecret) { accessKeySecret = it }
+            }
+            "compatible" -> {
+                FormField("baseURL", baseURL) { baseURL = it }
+                Text("例如 https://api.example.com/v1，不含 /chat/completions", color = Muted, fontSize = 12.sp)
+                FormField("apiKey（可为空）", apiKey) { apiKey = it }
             }
             else -> {
                 FormField("apiKey", apiKey) { apiKey = it }
@@ -1748,6 +1756,8 @@ private fun defaultModelTemplate(type: String): JSONObject = when (type) {
     "mistral" -> commonModelTemplate("mistral-large-4", "mistral", "mistral-large-4", 0.2)
     "tencent" -> commonModelTemplate("tencent-kimi-k3", "tencent", "kimi-k3", 1.0)
     "cohere" -> commonModelTemplate("cohere-command-a-plus-05-2026", "cohere", "command-a-plus-05-2026", 0.2)
+    "compatible" -> commonModelTemplate("custom-compatible", "compatible", "", 0.2)
+        .put("enabled", false).put("baseURL", "")
     else -> commonModelTemplate("openai-gpt-6-astra", "openai", "gpt-6-astra", 1.0)
 }
 
@@ -1767,7 +1777,7 @@ private val MODEL_TYPES = listOf(
     "openai", "claude", "grok", "gemini", "cloudflare", "openrouter", "poixe",
     "siliconflow", "deepseek", "zhipu", "dmxapi", "modelscope", "moonshot",
     "volcengine", "poloapi", "bailian", "qianfan", "xunfei", "minimax",
-    "sensecore", "mistral", "tencent", "cohere"
+    "sensecore", "mistral", "tencent", "cohere", "compatible"
 )
 
 private fun serviceTypeLabel(type: String): String = when (type) {

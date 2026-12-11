@@ -217,7 +217,6 @@ class yuketang:
                 url = f"https://{self.domain}/api/v3/lesson/notkn/checkin"
                 headers = {
                     "cookie" : self.cookie,
-                    "x-csrftoken" : self.cookie.split("csrftoken=")[1].split(";")[0],
                     "Content-Type" : "application/json"
                 }
                 try:
@@ -240,7 +239,6 @@ class yuketang:
                 url = f"https://{self.domain}/v/course_meta/join_classroom"
                 headers = {
                     "cookie": self.cookie,
-                    "x-csrftoken": self.cookie.split("csrftoken=")[1].split(";")[0],
                     "Content-Type": "application/json"
                 }
                 try:
@@ -505,7 +503,6 @@ class yuketang:
         url = f"https://{self.domain}/v/exam/gen_token"
         headers = {
             "cookie": self.cookie,
-            "x-csrftoken": self.cookie.split("csrftoken=")[1].split(";")[0],
             "User-Agent": self.ua
         }
         data = {
@@ -995,9 +992,8 @@ class yuketang:
             }
             await websocket.send(json.dumps(hello_message))
             server_response = await recv_json(websocket)
-            qrcode_url = server_response['ticket']
-            download_qrcode(qrcode_url, self.name)
-            await asyncio.to_thread(self.msgmgr.sendImage, os.path.join(qr_dir, f"qrcode_{sanitize_filename(self.name)}.jpg"))
+            qr_filename = generate_qrcode(server_response['qrcode'], self.name)
+            await asyncio.to_thread(self.msgmgr.sendImage, qr_filename)
             server_response = await asyncio.wait_for(recv_json(websocket), timeout=60)
             self.login_yuketang(server_response['UserID'], server_response['Auth'])
 

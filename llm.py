@@ -24,92 +24,112 @@ timeout = config['llm']['timeout']
 threads = config['llm']['threads']
 models = config['llm']['models']
 
-class LLMManager:
-    def __init__(self):
-        self.answers = []
+class ModelConfigError(ValueError):
+    pass
 
-    def _generate_answer(self, tp, folder, query, config):
+def model_error(exc, config):
+    if isinstance(exc, ModelConfigError):
+        return "config", str(exc)
+    if isinstance(exc, FileNotFoundError):
+        return "input", str(exc)
+    if isinstance(exc, requests.Timeout):
+        return "request", f"模型请求超时（{timeout} 秒）"
+    if isinstance(exc, requests.HTTPError) and exc.response is not None:
+        response = exc.response
+        detail = f"HTTP {response.status_code} {response.reason or ''}".strip()
         try:
-            start = time.time()
-            func = globals().get(f"generate_{tp}_answer")
-            if not callable(func):
-                print(f"未知类型: {tp}")
-                return
-            answer = func(query, folder, config)
-            end = time.time()
-            usedTime = f"{end - start:.2f}s"
-            if answer: self.answers.append({
-                "name": config['name'],
-                "type": config['type'],
-                "model": config['model'],
-                "score": config['score'],
-                "usedTime": usedTime,
-                "answer": answer
-            })
-        except:
-            pass
+            body = response.json()
+        except ValueError:
+            return "request", detail
+        error = body.get("error", body) if isinstance(body, dict) else None
+        message = error.get("message") if isinstance(error, dict) else error
+        if isinstance(message, str) and message.strip():
+            for key in ("apiKey", "apiToken", "accessToken", "accessKeyId", "accessKeySecret"):
+                if config.get(key):
+                    message = message.replace(config[key], "***")
+            detail += "：" + " ".join(message.split())[:240]
+        return "request", detail
+    if isinstance(exc, requests.RequestException):
+        return "request", type(exc).__name__
+    return "model", f"{type(exc).__name__}: {exc}"
+
+class LLMManager:
+    def _generate_answer(self, folder, query, config):
+        tp = config["type"]
+        func = globals().get(f"generate_{tp}_answer")
+        if func is None:
+            raise ModelConfigError(f"不支持的模型类型 {tp}")
+        start = time.monotonic()
+        answer = func(query, folder, config)
+        return {
+            "name": config["name"], "type": tp, "model": config["model"],
+            "score": config["score"], "usedTime": f"{time.monotonic() - start:.2f}s",
+            "answer": answer,
+        }
 
     def generateAnswer(self, folder):
-        reply = {"result": [], "best_answer": {}}
-        with open(os.path.join(folder, "problems.txt"), "r", encoding="utf-8") as f:
-            problems = ast.literal_eval(f.read().strip())
-        query = convert_problems_to_query(problems)
-        if not query: return reply
-        with ThreadPoolExecutor(max_workers=threads) as pool:
-            tasks = [pool.submit(self._generate_answer, m['type'], folder, query, m) for m in models if m.get('enabled', False)]
-            for future in as_completed(tasks):
-                try:
-                    future.result()
-                except Exception as e:
-                    print(f"生成失败: {e}")
+        reply = {"result": [], "best_answer": {}, "errors": [], "missing": []}
 
-        if not self.answers: return reply
-        for r in self.answers:
-            answer_dict = convert_answer_to_dict(r['answer'], problems)
-            if answer_dict: reply["result"].append({
-                "name": r['name'],
-                "type": r['type'],
-                "model": r['model'],
-                "score": r['score'],
-                "usedTime": r['usedTime'],
-                "answer_dict": answer_dict,
-                "answer": r['answer']
-            })
-        reply["result"].sort(key=lambda x: -float(x['usedTime'][:-1]))
-        best_answer = {}
-        for page in problems.keys():
-            page_answers = [r['answer_dict'][page] for r in reply['result'] if page in r['answer_dict']]
-            scoreList = [r['score'] for r in reply['result'] if page in r['answer_dict']]
-            if not page_answers: continue
-            tp = problems[page]['problemType']
-            if tp == 1:
-                best_answer[page] = best_item(page_answers, scoreList)
-            elif tp == 2:
-                best_answer[page] = best_item(page_answers, scoreList)
-            elif tp == 3:
-                best_answer[page] = best_item(page_answers, scoreList)
-            elif tp == 4:
-                new_list = []
-                for i in range(min([len(ans) for ans in page_answers])):
-                    new_list.append(best_item([[ans[i]] for ans in page_answers], scoreList)[0])
-                best_answer[page] = new_list
-            elif tp == 5:
-                new_list = []
-                for i in range(min([len(ans) for ans in page_answers])):
-                    new_list.append(best_item([[ans[i]] for ans in page_answers], scoreList)[0])
-                best_answer[page] = new_list
-            elif tp == 6:
-                best_answer[page] = best_item(page_answers, scoreList)
-            else:
-                new_list = []
-                for i in range(min([len(ans) for ans in page_answers])):
-                    new_list.append(best_item([[ans[i]] for ans in page_answers], scoreList)[0])
-                best_answer[page] = new_list
-        reply["result"].sort(key=lambda x: float(x['usedTime'][:-1]))
-        reply["best_answer"] = best_answer
+        def report(model, stage, detail):
+            reply["errors"].append({"model": model, "stage": stage, "detail": detail})
+            print(f"[{model}] {stage}: {detail}")
+
+        try:
+            with open(os.path.join(folder, "problems.txt"), "r", encoding="utf-8") as f:
+                problems = ast.literal_eval(f.read().strip())
+        except (OSError, SyntaxError, ValueError) as exc:
+            report("-", "problem", f"无法读取 problems.txt：{exc}")
+            return reply
+        reply["missing"] = list(problems)
+        if not problems:
+            report("-", "problem", "没有题目")
+            return reply
+        enabled = [m for m in models if m.get("enabled")]
+        if not enabled:
+            report("-", "config", "没有启用任何模型")
+            return reply
+        query = convert_problems_to_query(problems)
+        with ThreadPoolExecutor(max_workers=threads) as pool:
+            tasks = {pool.submit(self._generate_answer, folder, query, m): m for m in enabled}
+            for future in as_completed(tasks):
+                config = tasks[future]
+                label = config.get("name") or config.get("model") or "-"
+                try:
+                    result = future.result()
+                except Exception as exc:
+                    report(label, *model_error(exc, config))
+                    continue
+                answer = result["answer"]
+                if answer is None or (isinstance(answer, str) and not answer.strip()):
+                    report(label, "empty", "接口返回了空内容")
+                    continue
+                parsed = convert_answer_to_dict(answer, problems)
+                if parsed:
+                    result["answer_dict"] = parsed
+                    reply["result"].append(result)
+                skipped = [str(page) for page in problems if page not in parsed]
+                if skipped:
+                    report(label, "parse", "未解析到有效答案的页码：" + ", ".join(skipped))
+
+        # 得分和票数相同的候选答案沿用原有的投票顺序。
+        reply["result"].sort(key=lambda r: -float(r["usedTime"][:-1]))
+        for page, problem in problems.items():
+            votes = [r for r in reply["result"] if page in r["answer_dict"]]
+            if votes:
+                reply["best_answer"][page] = vote_answers(
+                    [r["answer_dict"][page] for r in votes],
+                    problem["problemType"], [r["score"] for r in votes],
+                )
+        reply["result"].sort(key=lambda r: float(r["usedTime"][:-1]))
+        reply["missing"] = [page for page in problems if page not in reply["best_answer"]]
         return reply
 
-def best_item(lst, scoreList=[]):
+def vote_answers(answers, problem_type, scores=None):
+    if problem_type in (1, 2, 3, 6):
+        return best_item(answers, scores)
+    return [best_item([[text] for text in column], scores)[0] for column in zip(*answers)]
+
+def best_item(lst, scoreList=None):
     freq = {}
     score = {}
     seen = set()
@@ -199,7 +219,7 @@ def convert_problems_to_query(problems):
                 query_part += "题目参考该页内容,"
             query_part += "你应该结合题目给出一个答案,尽量简明扼要"
             format_part += "[\"主观题答案\"]"
-        if tp == 6:
+        elif tp == 6:
             query_part += "判断题,"
             if details.get('body').strip():
                 query_part += f"题目是\"{details['body'].strip()}\","
@@ -229,98 +249,51 @@ def convert_problems_to_query(problems):
     query += "最终答案格式可参照如下: ~~~~~{" + ", ".join(format_parts) + "}~~~~~ .按上述要求,请你给出并只给出最终答案."
     return query
 
+def normalize_page_answer(values, problem):
+    if not isinstance(values, list) or not values:
+        return []
+    tp = problem["problemType"]
+    if tp in (1, 2, 3, 6):
+        options = [key for key in problem["option_keys"] if key in values]
+        if tp in (1, 6):
+            return options[:1]
+        if tp == 3 and len(options) > problem["pollingCount"]:
+            return []
+        return options
+    if tp == 4 and len(values) != problem["num_blanks"]:
+        return []
+    if tp == 5 and len(values) != 1:
+        return []
+    if not all(isinstance(value, str) and value.strip() for value in values):
+        return []
+    return [value.strip() for value in values]
+
 def convert_answer_to_dict(answer, problems):
-    correction_dict = {}
-    if not answer:
-        return correction_dict
-    new_answer = answer.replace('\\"', '"').replace("\\n", " ").replace("\\t", " ").replace("\\r", " ")
-    answer_dicts = re.findall(r'~\s*({.*?})\s*~', new_answer, re.DOTALL)
-    if not answer_dicts:
-        answer_dicts = re.findall(r'({.*?})', new_answer, re.DOTALL)
-    pages = list(problems.keys())
-    all_answers = {page: [] for page in pages}
-    for a in answer_dicts:
+    if not isinstance(answer, str):
+        return {}
+    text = answer.replace('\\"', '"').replace("\\n", " ").replace("\\t", " ").replace("\\r", " ")
+    candidates = re.findall(r'~\s*({.*?})\s*~', text, re.DOTALL)
+    if not candidates:
+        candidates = re.findall(r'({.*?})', text, re.DOTALL)
+    answers = {page: [] for page in problems}
+    for candidate in candidates:
         try:
-            answer_dict = json.loads(a)
-            answer_dict = {int(k): v for k, v in answer_dict.items()}
-            for page in [p for p in pages if p in answer_dict]:
-                tp = problems[page]['problemType']
-                if tp == 1:
-                    if not isinstance(answer_dict[page], list):
-                        print(f"答案格式错误, 第{page}页应为单选题, 答案应为只含一个选项的列表")
-                        continue
-                    options = [opt for opt in problems[page]['option_keys'] if opt in answer_dict[page]]
-                    if options:
-                        all_answers[page].append([options[0]])
-                elif tp == 2:
-                    if not isinstance(answer_dict[page], list):
-                        print(f"答案格式错误, 第{page}页应为多选题, 答案应为含一个或多个选项的列表")
-                        continue
-                    options = [opt for opt in problems[page]['option_keys'] if opt in answer_dict[page]]
-                    if options:
-                        all_answers[page].append(options)
-                elif tp == 3:
-                    if not isinstance(answer_dict[page], list):
-                        print(f"答案格式错误, 第{page}页应为投票题, 答案应为含一个或多个选项的列表")
-                        continue
-                    options = [opt for opt in problems[page]['option_keys'] if opt in answer_dict[page]]
-                    if options and len(options) <= problems[page]['pollingCount']:
-                        all_answers[page].append(options)
-                elif tp == 4:
-                    if not isinstance(answer_dict[page], list) or len(answer_dict[page]) != problems[page]["num_blanks"]:
-                        print(f"答案格式错误, 第{page}页应为填空题, 答案应为含{problems[page].get('num_blanks', 1)}个答案的列表")
-                        continue
-                    all_answers[page].append([ans.strip() for ans in answer_dict[page]])
-                elif tp == 5:
-                    if not isinstance(answer_dict[page], list) or len(answer_dict[page]) != 1:
-                        print(f"答案格式错误, 第{page}页应为主观题, 答案应为只含一个答案的列表")
-                        continue
-                    all_answers[page].append([ans.strip() for ans in answer_dict[page]])
-                elif tp == 6:
-                    if not isinstance(answer_dict[page], list):
-                        print(f"答案格式错误, 第{page}页应为判断题, 答案应为只含一个选项的列表")
-                        continue
-                    options = [opt for opt in problems[page]['option_keys'] if opt in answer_dict[page]]
-                    if options:
-                        all_answers[page].append([options[0]])
-                else:
-                    if not isinstance(answer_dict[page], list) or len(answer_dict[page]) < 1:
-                        print(f"答案格式错误, 第{page}页应为其它题型, 答案应为含合适答案的列表")
-                        continue
-                    all_answers[page].append([ans.strip() for ans in answer_dict[page]])
-        except Exception as e:
-            print(f"答案格式错误, 无法解析: {e}")
-    for page in pages:
-        if not all_answers.get(page): continue
-        tp = problems[page]['problemType']
-        if tp == 1:
-            correction_dict[page] = best_item(all_answers[page])
-        elif tp == 2:
-            correction_dict[page] = best_item(all_answers[page])
-        elif tp == 3:
-            correction_dict[page] = best_item(all_answers[page])
-        elif tp == 4:
-            new_list = []
-            for i in range(min([len(ans) for ans in all_answers[page]])):
-                new_list.append(best_item([[ans[i]] for ans in all_answers[page]])[0])
-            correction_dict[page] = new_list
-        elif tp == 5:
-            new_list = []
-            for i in range(min([len(ans) for ans in all_answers[page]])):
-                new_list.append(best_item([[ans[i]] for ans in all_answers[page]])[0])
-            correction_dict[page] = new_list
-        else:
-            new_list = []
-            for i in range(min([len(ans) for ans in all_answers[page]])):
-                new_list.append(best_item([[ans[i]] for ans in all_answers[page]])[0])
-            correction_dict[page] = new_list
-    return correction_dict
+            parsed = json.loads(candidate)
+        except ValueError:
+            continue
+        for page, problem in problems.items():
+            values = normalize_page_answer(parsed.get(str(page)), problem)
+            if values:
+                answers[page].append(values)
+    return {
+        page: vote_answers(values, problems[page]["problemType"])
+        for page, values in answers.items() if values
+    }
 
 def upload_openai_file(folder, config):
     files = [f for f in os.listdir(folder) if f.lower().endswith('.pdf')]
     if not files:
-        print("没有PDF文件")
-        return None
+        raise FileNotFoundError(f"目录 {folder} 中没有PDF文件")
     filepath = os.path.join(folder, files[0])
     with open(filepath, "rb") as f:
         files ={
@@ -332,13 +305,9 @@ def upload_openai_file(folder, config):
     headers = {
         "Authorization": f"Bearer {config['apiKey']}"
     }
-    try:
-        r = requests.post("https://api.openai.com/v1/files", headers=headers, files=files, data=data, timeout=timeout)
-        r.raise_for_status()
-        return r.json()["id"]
-    except Exception as e:
-        print(f"OpenAI文件上传发生错误: {e}")
-        return None
+    r = requests.post("https://api.openai.com/v1/files", headers=headers, files=files, data=data, timeout=timeout)
+    r.raise_for_status()
+    return r.json()["id"]
 
 def generate_openai_answer(query, folder, config):
     file_id = upload_openai_file(folder, config)
@@ -361,20 +330,15 @@ def generate_openai_answer(query, folder, config):
     if config['prompt']:
         payload["input"].append({"role": "system", "content": config['prompt']})
     payload["input"].append({"role": "user", "content": content})
-    try:
-        r = requests.post("https://api.openai.com/v1/responses", headers=headers, data=json.dumps(payload), timeout=timeout)
-        r.raise_for_status()
-        text = "\n".join([c.get("content", [])[0].get("text", "") for c in r.json().get("output", [{}]) if c.get("type", "") == "message"]).strip()
-    except Exception as e:
-        print(f"OpenAI生成回答发生错误: {e}")
-        return None
+    r = requests.post("https://api.openai.com/v1/responses", headers=headers, data=json.dumps(payload), timeout=timeout)
+    r.raise_for_status()
+    text = "\n".join([c.get("content", [])[0].get("text", "") for c in r.json().get("output", [{}]) if c.get("type", "") == "message"]).strip()
     return text
 
 def upload_claude_file(folder, config):
     files = [f for f in os.listdir(folder) if f.lower().endswith('.pdf')]
     if not files:
-        print("没有PDF文件")
-        return None
+        raise FileNotFoundError(f"目录 {folder} 中没有PDF文件")
     filepath = os.path.join(folder, files[0])
     headers = {
         "x-api-key": config['apiKey'],
@@ -385,13 +349,9 @@ def upload_claude_file(folder, config):
         files ={
             "file": (os.path.basename(filepath), f.read(), "application/pdf")
         }
-    try:
-        r = requests.post("https://api.anthropic.com/v1/files", headers=headers, files=files, timeout=timeout)
-        r.raise_for_status()
-        return r.json()["id"]
-    except Exception as e:
-        print(f"Claude文件上传发生错误: {e}")
-        return None
+    r = requests.post("https://api.anthropic.com/v1/files", headers=headers, files=files, timeout=timeout)
+    r.raise_for_status()
+    return r.json()["id"]
 
 def generate_claude_answer(query, folder, config):
     file_id = upload_claude_file(folder, config)
@@ -419,20 +379,15 @@ def generate_claude_answer(query, folder, config):
         payload["system"] = [
             {"type": "text", "text": config['prompt']}
         ]
-    try:
-        r = requests.post("https://api.anthropic.com/v1/messages", headers=headers, json=payload, timeout=timeout)
-        r.raise_for_status()
-        text = "\n".join([c.get("text", "") for c in r.json().get("content", [{}]) if c.get("type", "") == "text"]).strip()
-    except Exception as e:
-        print(f"Claude生成回答发生错误: {e}")
-        return None
+    r = requests.post("https://api.anthropic.com/v1/messages", headers=headers, json=payload, timeout=timeout)
+    r.raise_for_status()
+    text = "\n".join([c.get("text", "") for c in r.json().get("content", [{}]) if c.get("type", "") == "text"]).strip()
     return text
 
 def upload_grok_file(folder, config):
     files = [f for f in os.listdir(folder) if f.lower().endswith('.pdf')]
     if not files:
-        print("没有PDF文件")
-        return None
+        raise FileNotFoundError(f"目录 {folder} 中没有PDF文件")
     filepath = os.path.join(folder, files[0])
     headers = {
         "Authorization": f"Bearer {config['apiKey']}"
@@ -445,13 +400,9 @@ def upload_grok_file(folder, config):
         files ={
             "file": (os.path.basename(filepath), f.read(), "application/pdf")
         }
-    try:
-        r = requests.post("https://api.x.ai/v1/files", headers=headers, files=files, data=data, timeout=timeout)
-        r.raise_for_status()
-        return r.json()["id"]
-    except Exception as e:
-        print(f"Grok文件上传发生错误: {e}")
-        return None
+    r = requests.post("https://api.x.ai/v1/files", headers=headers, files=files, data=data, timeout=timeout)
+    r.raise_for_status()
+    return r.json()["id"]
 
 def generate_grok_answer(query, folder, config):
     file_id = upload_grok_file(folder, config)
@@ -475,20 +426,15 @@ def generate_grok_answer(query, folder, config):
     if config['prompt']:
         payload["input"].append({"role": "system", "content": config['prompt']})
     payload["input"].append({"role": "user", "content": content})
-    try:
-        r = requests.post("https://api.x.ai/v1/responses", headers=headers, data=json.dumps(payload), timeout=timeout)
-        r.raise_for_status()
-        text = "\n".join([c.get("content", [])[0].get("text", "") for c in r.json().get("output", [{}]) if c.get("type", "") == "message"]).strip()
-    except Exception as e:
-        print(f"Grok生成回答发生错误: {e}")
-        return None
+    r = requests.post("https://api.x.ai/v1/responses", headers=headers, data=json.dumps(payload), timeout=timeout)
+    r.raise_for_status()
+    text = "\n".join([c.get("content", [])[0].get("text", "") for c in r.json().get("output", [{}]) if c.get("type", "") == "message"]).strip()
     return text
 
 def upload_gemini_file(folder, config):
     files = [f for f in os.listdir(folder) if f.lower().endswith('.pdf')]
     if not files:
-        print("没有PDF文件")
-        return None
+        raise FileNotFoundError(f"目录 {folder} 中没有PDF文件")
     filepath = os.path.join(folder, files[0])
     with open(filepath, "rb") as f:
         data = f.read()
@@ -506,16 +452,12 @@ def upload_gemini_file(folder, config):
         "X-Goog-Upload-Command": "upload, finalize",
     }
     body = {"file": {"display_name": display_name}}
-    try:
-        r1 = requests.post(f"https://generativelanguage.googleapis.com/upload/v1beta/files?key={config['apiKey']}", headers=headers1, data=json.dumps(body), timeout=timeout)
-        r1.raise_for_status()
-        upload_url = r1.headers["X-Goog-Upload-Url"]
-        r2 = requests.post(upload_url, headers=headers2, data=data, timeout=timeout)
-        r2.raise_for_status()
-        return r2.json()['file']['uri']
-    except Exception as e:
-        print(f"Gemini文件上传发生错误: {e}")
-        return None
+    r1 = requests.post(f"https://generativelanguage.googleapis.com/upload/v1beta/files?key={config['apiKey']}", headers=headers1, data=json.dumps(body), timeout=timeout)
+    r1.raise_for_status()
+    upload_url = r1.headers["X-Goog-Upload-Url"]
+    r2 = requests.post(upload_url, headers=headers2, data=data, timeout=timeout)
+    r2.raise_for_status()
+    return r2.json()['file']['uri']
 
 def generate_gemini_answer(query, folder, config):
     file_uri = upload_gemini_file(folder, config)
@@ -534,20 +476,15 @@ def generate_gemini_answer(query, folder, config):
         },
         "contents": [{"role": "user", "parts": parts}]
     }
-    try:
-        r = requests.post(f"https://generativelanguage.googleapis.com/v1beta/models/{config['model']}:generateContent?key={config['apiKey']}", headers={"Content-Type": "application/json"}, data=json.dumps(payload))
-        r.raise_for_status()
-        text = "".join(p.get("text", "") for p in r.json().get("candidates", [{}])[0].get("content", {}).get("parts", []) if p.get("text"))
-    except Exception as e:
-        print(f"Gemini生成回答发生错误: {e}")
-        return None
+    r = requests.post(f"https://generativelanguage.googleapis.com/v1beta/models/{config['model']}:generateContent?key={config['apiKey']}", headers={"Content-Type": "application/json"}, data=json.dumps(payload), timeout=timeout)
+    r.raise_for_status()
+    text = "".join(p.get("text", "") for p in r.json().get("candidates", [{}])[0].get("content", {}).get("parts", []) if p.get("text"))
     return text
 
 def generate_cloudflare_answer(query, folder, config):
     filepath = os.path.join(folder, "long.jpg")
     if not os.path.exists(filepath):
-        print(f"文件 {filepath} 不存在")
-        return None
+        raise FileNotFoundError(f"文件 {filepath} 不存在")
     with open(filepath, "rb") as f:
         b64 = base64.b64encode(f.read()).decode("utf-8")
     data_uri = f"data:image/jpeg;base64,{b64}"
@@ -567,20 +504,15 @@ def generate_cloudflare_answer(query, folder, config):
     if config['prompt']:
         payload["messages"].append({"role": "system", "content": config['prompt']})
     payload["messages"].append({"role": "user", "content": content})
-    try:
-        r = requests.post(f"https://api.cloudflare.com/client/v4/accounts/{config['accountId']}/ai/run/{config['model']}", headers=headers, data=json.dumps(payload), timeout=timeout)
-        r.raise_for_status()
-        text = r.json().get("result", {}).get("choices", [{}])[0].get("message", {}).get("content", '')
-    except Exception as e:
-        print(f"Cloudflare生成回答发生错误: {e}")
-        return None
+    r = requests.post(f"https://api.cloudflare.com/client/v4/accounts/{config['accountId']}/ai/run/{config['model']}", headers=headers, data=json.dumps(payload), timeout=timeout)
+    r.raise_for_status()
+    text = r.json().get("result", {}).get("choices", [{}])[0].get("message", {}).get("content", '')
     return text
 
 def generate_openrouter_answer(query, folder, config):
     files = [f for f in os.listdir(folder) if f.lower().endswith('.pdf')]
     if not files:
-        print("没有PDF文件")
-        return None
+        raise FileNotFoundError(f"目录 {folder} 中没有PDF文件")
     filepath = os.path.join(folder, files[0])
     with open(filepath, "rb") as f:
         b64 = base64.b64encode(f.read()).decode("utf-8")
@@ -603,20 +535,15 @@ def generate_openrouter_answer(query, folder, config):
     if config['prompt']:
         payload["messages"].append({"role": "system", "content": config['prompt']})
     payload["messages"].append({"role": "user", "content": content})
-    try:
-        r = requests.post("https://openrouter.ai/api/v1/chat/completions", headers=headers, data=json.dumps(payload), timeout=timeout)
-        r.raise_for_status()
-        text = r.json().get("choices", [{}])[0].get("message", {}).get("content", '')
-    except Exception as e:
-        print(f"OpenRouter生成回答发生错误: {e}")
-        return None
+    r = requests.post("https://openrouter.ai/api/v1/chat/completions", headers=headers, data=json.dumps(payload), timeout=timeout)
+    r.raise_for_status()
+    text = r.json().get("choices", [{}])[0].get("message", {}).get("content", '')
     return text
 
 def generate_poixe_answer(query, folder, config):
     filepath = os.path.join(folder, "long.jpg")
     if not os.path.exists(filepath):
-        print(f"文件 {filepath} 不存在")
-        return None
+        raise FileNotFoundError(f"文件 {filepath} 不存在")
     with open(filepath, "rb") as f:
         b64 = base64.b64encode(f.read()).decode("utf-8")
     data_uri = f"data:image/jpeg;base64,{b64}"
@@ -637,20 +564,15 @@ def generate_poixe_answer(query, folder, config):
     if config['prompt']:
         payload["messages"].append({"role": "system", "content": config['prompt']})
     payload["messages"].append({"role": "user", "content": content})
-    try:
-        r = requests.post("https://api.poixe.com/v1/chat/completions", headers=headers, data=json.dumps(payload), timeout=timeout)
-        r.raise_for_status()
-        text = r.json().get("choices", [{}])[0].get("message", {}).get("content", '')
-    except Exception as e:
-        print(f"Poixe生成回答发生错误: {e}")
-        return None
+    r = requests.post("https://api.poixe.com/v1/chat/completions", headers=headers, data=json.dumps(payload), timeout=timeout)
+    r.raise_for_status()
+    text = r.json().get("choices", [{}])[0].get("message", {}).get("content", '')
     return text
 
 def generate_siliconflow_answer(query, folder, config):
     filepath = os.path.join(folder, "long.jpg")
     if not os.path.exists(filepath):
-        print(f"文件 {filepath} 不存在")
-        return None
+        raise FileNotFoundError(f"文件 {filepath} 不存在")
     with open(filepath, "rb") as f:
         b64 = base64.b64encode(f.read()).decode("utf-8")
     data_uri = f"data:image/jpeg;base64,{b64}"
@@ -671,20 +593,15 @@ def generate_siliconflow_answer(query, folder, config):
     if config['prompt']:
         payload["messages"].append({"role": "system", "content": config['prompt']})
     payload["messages"].append({"role": "user", "content": content})
-    try:
-        r = requests.post("https://api.siliconflow.cn/v1/chat/completions", headers=headers, data=json.dumps(payload), timeout=timeout)
-        r.raise_for_status()
-        text = r.json().get("choices", [{}])[0].get("message", {}).get("content", '')
-    except Exception as e:
-        print(f"SiliconFlow生成回答发生错误: {e}")
-        return None
+    r = requests.post("https://api.siliconflow.cn/v1/chat/completions", headers=headers, data=json.dumps(payload), timeout=timeout)
+    r.raise_for_status()
+    text = r.json().get("choices", [{}])[0].get("message", {}).get("content", '')
     return text
 
 def upload_deepseek_file(folder, config):
     filepath = os.path.join(folder, "grid.jpg")
     if not os.path.exists(filepath):
-        print(f"文件 {filepath} 不存在")
-        return None
+        raise FileNotFoundError(f"文件 {filepath} 不存在")
     headers = {
         "Authorization": f"Bearer {config['apiKey']}"
     }
@@ -697,14 +614,10 @@ def upload_deepseek_file(folder, config):
         files = {
             "file": (os.path.basename(filepath), f.read(), "image/jpeg")
         }
-    try:
-        r = requests.post("https://api.deepseek.com/files", headers=headers, files=files, data=data, timeout=timeout)
-        r.raise_for_status()
-        file_id = r.json()["id"]
-        return file_id
-    except Exception as e:
-        print(f"DeepSeek文件上传发生错误: {e}")
-        return None
+    r = requests.post("https://api.deepseek.com/files", headers=headers, files=files, data=data, timeout=timeout)
+    r.raise_for_status()
+    file_id = r.json()["id"]
+    return file_id
 
 def generate_deepseek_answer(query, folder, config):
     file_id = upload_deepseek_file(folder, config)
@@ -728,20 +641,15 @@ def generate_deepseek_answer(query, folder, config):
     if config['prompt']:
         payload["messages"].append({"role": "system", "content": config['prompt']})
     payload["messages"].append({"role": "user", "content": content})
-    try:
-        r = requests.post("https://api.deepseek.com/chat/completions", headers=headers, data=json.dumps(payload), timeout=timeout)
-        r.raise_for_status()
-        text = r.json().get("choices", [{}])[0].get("message", {}).get("content", '')
-        return text
-    except Exception as e:
-        print(f"DeepSeek生成回答发生错误: {e}")
-        return None
+    r = requests.post("https://api.deepseek.com/chat/completions", headers=headers, data=json.dumps(payload), timeout=timeout)
+    r.raise_for_status()
+    text = r.json().get("choices", [{}])[0].get("message", {}).get("content", '')
+    return text
 
 def generate_zhipu_answer(query, folder, config):
     filepath = os.path.join(folder, "rect.jpg")
     if not os.path.exists(filepath):
-        print(f"文件 {filepath} 不存在")
-        return None
+        raise FileNotFoundError(f"文件 {filepath} 不存在")
     with open(filepath, "rb") as f:
         b64 = base64.b64encode(f.read()).decode("utf-8")
     data_uri = f"data:image/jpeg;base64,{b64}"
@@ -762,20 +670,15 @@ def generate_zhipu_answer(query, folder, config):
     if config['prompt']:
         payload["messages"].append({"role": "system", "content": config['prompt']})
     payload["messages"].append({"role": "user", "content": content})
-    try:
-        r = requests.post("https://open.bigmodel.cn/api/paas/v4/chat/completions", headers=headers, data=json.dumps(payload), timeout=timeout)
-        r.raise_for_status()
-        text = r.json().get("choices", [{}])[0].get("message", {}).get("content", '')
-    except Exception as e:
-        print(f"ZhiPu生成回答发生错误: {e}")
-        return None
+    r = requests.post("https://open.bigmodel.cn/api/paas/v4/chat/completions", headers=headers, data=json.dumps(payload), timeout=timeout)
+    r.raise_for_status()
+    text = r.json().get("choices", [{}])[0].get("message", {}).get("content", '')
     return text
 
 def generate_dmxapi_answer(query, folder, config):
     filepath = os.path.join(folder, "long.jpg")
     if not os.path.exists(filepath):
-        print(f"文件 {filepath} 不存在")
-        return None
+        raise FileNotFoundError(f"文件 {filepath} 不存在")
     with open(filepath, "rb") as f:
         b64 = base64.b64encode(f.read()).decode("utf-8")
     data_uri = f"data:image/jpeg;base64,{b64}"
@@ -798,20 +701,15 @@ def generate_dmxapi_answer(query, folder, config):
     if config['prompt']:
         payload["messages"].append({"role": "system", "content": config['prompt']})
     payload["messages"].append({"role": "user", "content": content})
-    try:
-        r = requests.post("https://www.dmxapi.cn/v1/chat/completions", headers=headers, data=json.dumps(payload), timeout=timeout)
-        r.raise_for_status()
-        text = r.json().get("choices", [{}])[0].get("message", {}).get("content", '')
-    except Exception as e:
-        print(f"DMXAPI生成回答发生错误: {e}")
-        return None
+    r = requests.post("https://www.dmxapi.cn/v1/chat/completions", headers=headers, data=json.dumps(payload), timeout=timeout)
+    r.raise_for_status()
+    text = r.json().get("choices", [{}])[0].get("message", {}).get("content", '')
     return text
 
 def generate_modelscope_answer(query, folder, config):
     filepath = os.path.join(folder, "rect.jpg")
     if not os.path.exists(filepath):
-        print(f"文件 {filepath} 不存在")
-        return None
+        raise FileNotFoundError(f"文件 {filepath} 不存在")
     with open(filepath, "rb") as f:
         b64 = base64.b64encode(f.read()).decode("utf-8")
     data_uri = f"data:image/jpeg;base64,{b64}"
@@ -832,20 +730,15 @@ def generate_modelscope_answer(query, folder, config):
     if config['prompt']:
         payload["messages"].append({"role": "system", "content": config['prompt']})
     payload["messages"].append({"role": "user", "content": content})
-    try:
-        r = requests.post("https://api-inference.modelscope.cn/v1/chat/completions", headers=headers, data=json.dumps(payload), timeout=timeout)
-        r.raise_for_status()
-        text = r.json().get("choices", [{}])[0].get("message", {}).get("content", '')
-    except Exception as e:
-        print(f"ModelScope生成回答发生错误: {e}")
-        return None
+    r = requests.post("https://api-inference.modelscope.cn/v1/chat/completions", headers=headers, data=json.dumps(payload), timeout=timeout)
+    r.raise_for_status()
+    text = r.json().get("choices", [{}])[0].get("message", {}).get("content", '')
     return text
 
 def generate_moonshot_answer(query, folder, config):
     filepath = os.path.join(folder, "long.jpg")
     if not os.path.exists(filepath):
-        print(f"文件 {filepath} 不存在")
-        return None
+        raise FileNotFoundError(f"文件 {filepath} 不存在")
     with open(filepath, "rb") as f:
         b64 = base64.b64encode(f.read()).decode("utf-8")
     data_uri = f"data:image/jpeg;base64,{b64}"
@@ -866,20 +759,15 @@ def generate_moonshot_answer(query, folder, config):
     if config['prompt']:
         payload["messages"].append({"role": "system", "content": config['prompt']})
     payload["messages"].append({"role": "user", "content": content})
-    try:
-        r = requests.post("https://api.moonshot.cn/v1/chat/completions", headers=headers, data=json.dumps(payload), timeout=timeout)
-        r.raise_for_status()
-        text = r.json().get("choices", [{}])[0].get("message", {}).get("content", '')
-    except Exception as e:
-        print(f"Moonshot生成回答发生错误: {e}")
-        return None
+    r = requests.post("https://api.moonshot.cn/v1/chat/completions", headers=headers, data=json.dumps(payload), timeout=timeout)
+    r.raise_for_status()
+    text = r.json().get("choices", [{}])[0].get("message", {}).get("content", '')
     return text
 
 def generate_volcengine_answer(query, folder, config):
     filepath = os.path.join(folder, "long.jpg")
     if not os.path.exists(filepath):
-        print(f"文件 {filepath} 不存在")
-        return None
+        raise FileNotFoundError(f"文件 {filepath} 不存在")
     with open(filepath, "rb") as f:
         b64 = base64.b64encode(f.read()).decode("utf-8")
     data_uri = f"data:image/jpeg;base64,{b64}"
@@ -903,20 +791,15 @@ def generate_volcengine_answer(query, folder, config):
     if config['prompt']:
         payload["messages"].append({"role": "system", "content": config['prompt']})
     payload["messages"].append({"role": "user", "content": content})
-    try:
-        r = requests.post("https://ark.cn-beijing.volces.com/api/v3/chat/completions", headers=headers, data=json.dumps(payload), timeout=timeout)
-        r.raise_for_status()
-        text = r.json().get("choices", [{}])[0].get("message", {}).get("content", '')
-    except Exception as e:
-        print(f"Volcengine生成回答发生错误: {e}")
-        return None
+    r = requests.post("https://ark.cn-beijing.volces.com/api/v3/chat/completions", headers=headers, data=json.dumps(payload), timeout=timeout)
+    r.raise_for_status()
+    text = r.json().get("choices", [{}])[0].get("message", {}).get("content", '')
     return text
 
 def generate_poloapi_answer(query, folder, config):
     files = [f for f in os.listdir(folder) if f.lower().endswith('.pdf')]
     if not files:
-        print("没有PDF文件")
-        return None
+        raise FileNotFoundError(f"目录 {folder} 中没有PDF文件")
     filepath = os.path.join(folder, files[0])
     with open(filepath, "rb") as f:
         b64 = base64.b64encode(f.read()).decode("utf-8")
@@ -938,20 +821,15 @@ def generate_poloapi_answer(query, folder, config):
     if config['prompt']:
         payload["messages"].append({"role": "system", "content": config['prompt']})
     payload["messages"].append({"role": "user", "content": content})
-    try:
-        r = requests.post("https://poloai.top/v1/chat/completions", headers=headers, data=json.dumps(payload), timeout=timeout)
-        r.raise_for_status()
-        text = r.json().get("choices", [{}])[0].get("message", {}).get("content", '')
-    except Exception as e:
-        print(f"PoloAPI生成回答发生错误: {e}")
-        return None
+    r = requests.post("https://poloai.top/v1/chat/completions", headers=headers, data=json.dumps(payload), timeout=timeout)
+    r.raise_for_status()
+    text = r.json().get("choices", [{}])[0].get("message", {}).get("content", '')
     return text
 
 def generate_bailian_answer(query, folder, config):
     filepath = os.path.join(folder, "long.jpg")
     if not os.path.exists(filepath):
-        print(f"文件 {filepath} 不存在")
-        return None
+        raise FileNotFoundError(f"文件 {filepath} 不存在")
     with open(filepath, "rb") as f:
         b64 = base64.b64encode(f.read()).decode("utf-8")
     data_uri = f"data:image/jpeg;base64,{b64}"
@@ -973,20 +851,15 @@ def generate_bailian_answer(query, folder, config):
     if config['prompt']:
         payload["messages"].append({"role": "system", "content": config['prompt']})
     payload["messages"].append({"role": "user", "content": content})
-    try:
-        r = requests.post("https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions", headers=headers, data=json.dumps(payload), timeout=timeout)
-        r.raise_for_status()
-        text = r.json().get("choices", [{}])[0].get("message", {}).get("content", '')
-    except Exception as e:
-        print(f"BaiLian生成回答发生错误: {e}")
-        return None
+    r = requests.post("https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions", headers=headers, data=json.dumps(payload), timeout=timeout)
+    r.raise_for_status()
+    text = r.json().get("choices", [{}])[0].get("message", {}).get("content", '')
     return text
 
 def generate_qianfan_answer(query, folder, config):
     filepath = os.path.join(folder, "long.jpg")
     if not os.path.exists(filepath):
-        print(f"文件 {filepath} 不存在")
-        return None
+        raise FileNotFoundError(f"文件 {filepath} 不存在")
     with open(filepath, "rb") as f:
         b64 = base64.b64encode(f.read()).decode("utf-8")
     data_uri = f"data:image/jpeg;base64,{b64}"
@@ -1008,20 +881,15 @@ def generate_qianfan_answer(query, folder, config):
     if config['prompt']:
         payload["messages"].append({"role": "system", "content": config['prompt']})
     payload["messages"].append({"role": "user", "content": content})
-    try:
-        r = requests.post("https://qianfan.baidubce.com/v2/chat/completions", headers=headers, data=json.dumps(payload), timeout=timeout)
-        r.raise_for_status()
-        text = r.json().get("choices", [{}])[0].get("message", {}).get("content", '')
-    except Exception as e:
-        print(f"QianFan生成回答发生错误: {e}")
-        return None
+    r = requests.post("https://qianfan.baidubce.com/v2/chat/completions", headers=headers, data=json.dumps(payload), timeout=timeout)
+    r.raise_for_status()
+    text = r.json().get("choices", [{}])[0].get("message", {}).get("content", '')
     return text
 
 def generate_xunfei_answer(query, folder, config):
     filepath = os.path.join(folder, "long.jpg")
     if not os.path.exists(filepath):
-        print(f"文件 {filepath} 不存在")
-        return None
+        raise FileNotFoundError(f"文件 {filepath} 不存在")
     with open(filepath, "rb") as f:
         b64 = base64.b64encode(f.read()).decode("utf-8")
     data_uri = f"data:image/jpeg;base64,{b64}"
@@ -1042,20 +910,15 @@ def generate_xunfei_answer(query, folder, config):
     if config['prompt']:
         payload["messages"].append({"role": "system", "content": config['prompt']})
     payload["messages"].append({"role": "user", "content": content})
-    try:
-        r = requests.post("https://maas-api.cn-huabei-1.xf-yun.com/v2/chat/completions", headers=headers, data=json.dumps(payload), timeout=timeout)
-        r.raise_for_status()
-        text = r.json().get("choices", [{}])[0].get("message", {}).get("content", '')
-    except Exception as e:
-        print(f"XunFei生成回答发生错误: {e}")
-        return None
+    r = requests.post("https://maas-api.cn-huabei-1.xf-yun.com/v2/chat/completions", headers=headers, data=json.dumps(payload), timeout=timeout)
+    r.raise_for_status()
+    text = r.json().get("choices", [{}])[0].get("message", {}).get("content", '')
     return text
 
 def generate_minimax_answer(query, folder, config):
     filepath = os.path.join(folder, "long.jpg")
     if not os.path.exists(filepath):
-        print(f"文件 {filepath} 不存在")
-        return None
+        raise FileNotFoundError(f"文件 {filepath} 不存在")
     with open(filepath, "rb") as f:
         b64 = base64.b64encode(f.read()).decode("utf-8")
     data_uri = f"data:image/jpeg;base64,{b64}"
@@ -1076,13 +939,9 @@ def generate_minimax_answer(query, folder, config):
     if config['prompt']:
         payload["messages"].append({"role": "system", "content": config['prompt']})
     payload["messages"].append({"role": "user", "content": content})
-    try:
-        r = requests.post("https://api.minimaxi.com/v1/text/chatcompletion_v2", headers=headers, data=json.dumps(payload), timeout=timeout)
-        r.raise_for_status()
-        text = r.json().get("choices", [{}])[0].get("message", {}).get("content", '')
-    except Exception as e:
-        print(f"Minimax生成回答发生错误: {e}")
-        return None
+    r = requests.post("https://api.minimaxi.com/v1/text/chatcompletion_v2", headers=headers, data=json.dumps(payload), timeout=timeout)
+    r.raise_for_status()
+    text = r.json().get("choices", [{}])[0].get("message", {}).get("content", '')
     return text
 
 def get_sensecore_access_token(config):
@@ -1103,8 +962,7 @@ def generate_sensecore_answer(query, folder, config):
     access_token = get_sensecore_access_token(config)
     filepath = os.path.join(folder, "rect.jpg")
     if not os.path.exists(filepath):
-        print(f"文件 {filepath} 不存在")
-        return None
+        raise FileNotFoundError(f"文件 {filepath} 不存在")
     with open(filepath, "rb") as f:
         b64 = base64.b64encode(f.read()).decode('ascii')
     content = [
@@ -1127,20 +985,16 @@ def generate_sensecore_answer(query, folder, config):
     if config['prompt']:
         payload["messages"].append({"role": "system", "content": [{"type": "text", "text": config['prompt']}]})
     payload["messages"].append({"role": "user", "content": content})
-    try:
-        r = requests.post("https://api.sensenova.cn/v1/llm/chat-completions", headers=headers, data=json.dumps(payload), timeout=timeout)
-        r.raise_for_status()
-        text = r.json().get("data", {}).get("choices", [{}])[0].get("message", {})
-    except Exception as e:
-        print(f"SenseCore生成回答发生错误: {e}")
-        return None
+    r = requests.post("https://api.sensenova.cn/v1/llm/chat-completions", headers=headers, data=json.dumps(payload), timeout=timeout)
+    r.raise_for_status()
+    message = r.json().get("data", {}).get("choices", [{}])[0].get("message", '')
+    text = message.get("content", '') if isinstance(message, dict) else message
     return text
 
 def upload_mistral_file(folder, config):
     files = [f for f in os.listdir(folder) if f.lower().endswith('.pdf')]
     if not files:
-        print("没有PDF文件")
-        return None
+        raise FileNotFoundError(f"目录 {folder} 中没有PDF文件")
     filepath = os.path.join(folder, files[0])
     with open(filepath, "rb") as f:
         files ={
@@ -1152,13 +1006,9 @@ def upload_mistral_file(folder, config):
     headers = {
         "Authorization": f"Bearer {config['apiKey']}"
     }
-    try:
-        r = requests.post(f"https://api.mistral.ai/v1/files", headers=headers, files=files, data=data, timeout=timeout)
-        r.raise_for_status()
-        return r.json()["id"]
-    except Exception as e:
-        print(f"Mistral文件上传发生错误: {e}")
-        return None
+    r = requests.post(f"https://api.mistral.ai/v1/files", headers=headers, files=files, data=data, timeout=timeout)
+    r.raise_for_status()
+    return r.json()["id"]
 
 def generate_mistral_answer(query, folder, config):
     file_id = upload_mistral_file(folder, config)
@@ -1168,13 +1018,9 @@ def generate_mistral_answer(query, folder, config):
         "Authorization": f"Bearer {config['apiKey']}",
         "Content-Type": "application/json"
     }
-    try:
-        r = requests.get(f"https://api.mistral.ai/v1/files/{file_id}/url?expiry=24", headers=headers, timeout=timeout)
-        r.raise_for_status()
-        file_url = r.json().get("url", '')
-    except Exception as e:
-        print(f"Mistral获取文件信息发生错误: {e}")
-        return None
+    r = requests.get(f"https://api.mistral.ai/v1/files/{file_id}/url?expiry=24", headers=headers, timeout=timeout)
+    r.raise_for_status()
+    file_url = r.json().get("url", '')
 
     content = [
         {"type": "text", "text": query},
@@ -1189,20 +1035,15 @@ def generate_mistral_answer(query, folder, config):
     if config['prompt']:
         payload["messages"].append({"role": "system", "content": config['prompt']})
     payload["messages"].append({"role": "user", "content": content})
-    try:
-        r = requests.post("https://api.mistral.ai/v1/chat/completions", headers=headers, data=json.dumps(payload), timeout=timeout)
-        r.raise_for_status()
-        text = r.json().get("choices", [{}])[0].get("message", {}).get("content", '')
-    except Exception as e:
-        print(f"Mistral生成回答发生错误: {e}")
-        return None
+    r = requests.post("https://api.mistral.ai/v1/chat/completions", headers=headers, data=json.dumps(payload), timeout=timeout)
+    r.raise_for_status()
+    text = r.json().get("choices", [{}])[0].get("message", {}).get("content", '')
     return text
 
 def generate_tencent_answer(query, folder, config):
     filepath = os.path.join(folder, "long.jpg")
     if not os.path.exists(filepath):
-        print(f"文件 {filepath} 不存在")
-        return None
+        raise FileNotFoundError(f"文件 {filepath} 不存在")
     with open(filepath, "rb") as f:
         b64 = base64.b64encode(f.read()).decode("utf-8")
     data_uri = f"data:image/jpeg;base64,{b64}"
@@ -1224,47 +1065,54 @@ def generate_tencent_answer(query, folder, config):
     if config['prompt']:
         payload["messages"].append({"role": "system", "content": config['prompt']})
     payload["messages"].append({"role": "user", "content": content})
-    try:
-        r = requests.post("https://tokenhub.tencentmaas.com/v1/chat/completions", headers=headers, data=json.dumps(payload), timeout=timeout)
-        r.raise_for_status()
-        text = r.json().get("choices", [{}])[0].get("message", {}).get("content", '')
-    except Exception as e:
-        print(f"Tencent生成回答发生错误: {e}")
-        return None
+    r = requests.post("https://tokenhub.tencentmaas.com/v1/chat/completions", headers=headers, data=json.dumps(payload), timeout=timeout)
+    r.raise_for_status()
+    text = r.json().get("choices", [{}])[0].get("message", {}).get("content", '')
     return text
 
 def generate_cohere_answer(query, folder, config):
     filepath = os.path.join(folder, "long.jpg")
     if not os.path.exists(filepath):
-        print(f"文件 {filepath} 不存在")
-        return None
-    with open(filepath, "rb") as f:
-        b64 = base64.b64encode(f.read()).decode("utf-8")
-    data_uri = f"data:image/jpeg;base64,{b64}"
-    content = [
-        {"type": "text", "text": query},
-        {"type": "image_url", "image_url": {"url": data_uri}}
-    ]
-    headers = {
-        "Authorization": f"Bearer {config['apiKey']}",
-        "Content-Type": "application/json"
-    }
+        raise FileNotFoundError(f"文件 {filepath} 不存在")
+    return generate_compatible_answer(query, folder, {**config, "baseURL": "https://api.cohere.ai/compatibility/v1"})
+
+def generate_compatible_answer(query, folder, config):
+    base_url = config.get('baseURL')
+    if not isinstance(base_url, str) or not base_url.strip():
+        raise ModelConfigError("compatible 类型需要填写 baseURL")
+    base_url = base_url.strip().rstrip('/')
+    if not base_url.lower().startswith(('http://', 'https://')):
+        raise ModelConfigError("compatible 的 baseURL 必须以 http:// 或 https:// 开头")
+    model = config.get('model')
+    if not isinstance(model, str) or not model.strip():
+        raise ModelConfigError("compatible 类型需要填写 model")
+    api_key = config.get('apiKey') or ''
+    if not isinstance(api_key, str):
+        raise ModelConfigError("compatible 的 apiKey 必须为文本或留空")
+    headers = {"Content-Type": "application/json"}
+    if api_key.strip():
+        headers["Authorization"] = f"Bearer {api_key.strip()}"
+    content = query
+    filepath = os.path.join(folder, "long.jpg")
+    if os.path.exists(filepath):
+        with open(filepath, "rb") as f:
+            b64 = base64.b64encode(f.read()).decode("utf-8")
+        content = [
+            {"type": "text", "text": query},
+            {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}}
+        ]
     payload = {
-        "model": config['model'],
-        "temperature": config['temperature'],
+        "model": model.strip(),
+        "temperature": config.get('temperature', 0.2),
         "max_tokens": 8000,
         "messages": []
     }
-    if config['prompt']:
+    if config.get('prompt'):
         payload["messages"].append({"role": "system", "content": config['prompt']})
     payload["messages"].append({"role": "user", "content": content})
-    try:
-        r = requests.post("https://api.cohere.ai/compatibility/v1/chat/completions", headers=headers, data=json.dumps(payload), timeout=timeout)
-        r.raise_for_status()
-        text = r.json().get("choices", [{}])[0].get("message", {}).get("content", '')
-    except Exception as e:
-        print(f"Cohere生成回答发生错误: {e}")
-        return None
+    r = requests.post(base_url + "/chat/completions", headers=headers, data=json.dumps(payload), timeout=timeout)
+    r.raise_for_status()
+    text = r.json().get("choices", [{}])[0].get("message", {}).get("content", '')
     return text
 
 if __name__ == "__main__":

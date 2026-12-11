@@ -8,10 +8,10 @@ import freetype
 import math
 import qrcode
 from html import unescape
-from pyzbar.pyzbar import decode
 from PIL import Image, ImageDraw, ImageFont
 from datetime import datetime, timedelta
 from email.utils import parsedate_to_datetime
+from tempfile import NamedTemporaryFile
 from pytz import timezone
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from collections import Counter
@@ -46,32 +46,18 @@ def freeze(o):
 def equal_unordered(a, b):
     return freeze(a) == freeze(b)
 
-def download_qrcode(url, name):
+def generate_qrcode(url, name):
+    if not isinstance(url, str) or not url.strip():
+        raise ValueError("登录响应中的 qrcode 链接为空或格式错误")
     safe_name = sanitize_filename(name)
     qr_filename = os.path.join(qr_dir, f"qrcode_{safe_name}.jpg")
-    try:
-        res = requests.get(url, timeout=timeout)
-    except Exception as e:
-        print(f"[{name}]\n下载登录二维码时发生错误: {e}")
-        return
-    with open(qr_filename, "wb") as f:
-        f.write(res.content)
-    print(f"[{name}]\n登录二维码已保存为{qr_filename}")
-    barcode_url = ''
-    barcodes = decode(Image.open(qr_filename))
-    for barcode in barcodes:
-        barcode_url = barcode.data.decode("utf-8")
-
-    qr = qrcode.QRCode()
-    qr.add_data(barcode_url)
-    qr.print_ascii(invert=True)
 
     qr = qrcode.QRCode(
         error_correction=qrcode.constants.ERROR_CORRECT_H,
         box_size=10,
         border=4,
     )
-    qr.add_data(barcode_url)
+    qr.add_data(url)
     qr.make(fit=True)
     qr_img = qr.make_image(fill_color="black", back_color="white").convert("RGB")
 
@@ -103,7 +89,23 @@ def download_qrcode(url, name):
     y_text = pad_top
     draw.text((x_text, y_text), title, font=font, fill="black")
     canvas.paste(qr_img, (0, y_text + th + pad_between))
-    canvas.save(qr_filename)
+    tmp = NamedTemporaryFile(dir=qr_dir, suffix=".tmp", delete=False)
+    try:
+        with tmp:
+            canvas.save(tmp, format="JPEG")
+        os.replace(tmp.name, qr_filename)
+    finally:
+        if os.path.exists(tmp.name):
+            os.remove(tmp.name)
+    print(f"[{name}]\n登录二维码已保存为{qr_filename}")
+    terminal_qr = qrcode.QRCode()
+    terminal_qr.add_data(url)
+    try:
+        terminal_qr.print_ascii(invert=True)
+    except UnicodeEncodeError:
+        for row in terminal_qr.get_matrix():
+            print("".join("##" if cell else "  " for cell in row))
+    return qr_filename
 
 def cookie_date(response):
     set_cookie_str = response.headers.get('Set-Cookie', '')

@@ -5,6 +5,8 @@ local.properties
 .idea/
 *.iml
 .cxx/
+*.apk
+*.aab
 
 # Python caches and local environments
 __pycache__/
@@ -12,7 +14,7 @@ __pycache__/
 .venv/
 venv/
 
-# Runtime downloads, cookies, and logs (tracked examples remain tracked)
+# Runtime data (the model test inputs already tracked by Git are kept)
 /data/
 *.log
 
