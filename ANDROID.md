@@ -1,8 +1,14 @@
 # Android APK 构建与发布
 
-APK 使用 Chaquopy 运行仓库中的 Python 程序。当前默认版本为 `0.1.3`。
-推送到 `main` 会生成 `yuketang-helper-v0.1.3-debug.apk`。推送 `v0.1.3` 标签后，
-签名配置完整时会自动发布 `yuketang-helper-v0.1.3.apk`。
+APK 使用 Chaquopy 运行仓库中的 Python 程序。当前默认版本为 `0.1.4`。
+推送到 `main` 会生成 `yuketang-helper-v0.1.4-debug.apk`。推送 `v0.1.4` 标签后，
+签名配置完整时会自动发布 `yuketang-helper-v0.1.4.apk`。
+
+## 检查更新
+
+每次冷启动时，应用会在后台向 GitHub 查询一次最新正式版。发现更高版本时，
+首页“服务状态”右侧会显示版本号，点击即可在浏览器打开[最新发布页](https://github.com/thuhollow2/yuketang/releases/latest)。
+切换页面和从后台返回不会重复检查。无更新或检查失败时保持静默，不会自动下载安装。
 
 ## GitHub 自动构建
 
@@ -14,10 +20,10 @@ APK 使用 Chaquopy 运行仓库中的 Python 程序。当前默认版本为 `0.
   自动生成 signed release APK 并附加到同名 GitHub Release。
 
 分支构建使用 `app/build.gradle` 中的默认版本。`versionCode` 按
-`X * 1000000 + Y * 1000 + Z` 生成，`0.1.3` 对应 `1003`。
+`X * 1000000 + Y * 1000 + Z` 生成，`0.1.4` 对应 `1004`。
 `Y` 和 `Z` 的范围为 `0–999`。发布后续版本时，请同步递增标签和默认版本。
 
-### 发布 0.1.3
+### 发布 0.1.4
 
 在仓库根目录检查本次改动后，使用以下 PowerShell 命令提交并推送。
 
@@ -26,9 +32,9 @@ Set-Location E:\yuketang\public\yuketang
 git status --short
 git add -A
 git diff --cached --stat
-git commit -m "Release Android v0.1.3"
-git tag -a v0.1.3 -m "Release v0.1.3"
-git push --atomic origin main refs/tags/v0.1.3
+git commit -m "Release Android v0.1.4"
+git tag -a v0.1.4 -m "Release v0.1.4"
+git push --atomic origin main refs/tags/v0.1.4
 ```
 
 上述命令将提交和版本标签一并推送。只发布分支更新时，运行 `git push origin main` 即可触发调试版构建。
@@ -80,7 +86,7 @@ APK 的初始配置来自 `app/src/main/python/config.json`，其中包含默认
 .\gradlew.bat :app:assembleDebug
 ```
 
-产物为 `app/build/outputs/apk/debug/yuketang-helper-v0.1.3-debug.apk`。
+产物为 `app/build/outputs/apk/debug/yuketang-helper-v0.1.4-debug.apk`。
 Linux/macOS 使用 `./gradlew :app:assembleDebug`。正式签名版还需设置
 `ANDROID_KEYSTORE_PATH`、`ANDROID_KEYSTORE_PASSWORD`、`ANDROID_KEY_ALIAS`、
 `ANDROID_KEY_PASSWORD` 环境变量，再运行 `:app:assembleRelease`。

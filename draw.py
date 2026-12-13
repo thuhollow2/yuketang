@@ -1,18 +1,13 @@
+import base64
 import io
 import os
 import re
-import shutil
-import requests
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from PIL import Image, ImageDraw, ImageFont, ImageFile
+from functools import lru_cache
+from html import unescape
 
-current_dir = os.path.dirname(os.path.abspath(__file__))
-home_dir = os.environ.get("YUKETANG_HOME", current_dir)
-data_dir = os.path.join(home_dir, "data")
-os.makedirs(data_dir, exist_ok=True)
-file_dir = os.path.join(data_dir, "file")
-os.makedirs(file_dir, exist_ok=True)
-os.chdir(home_dir)
+import requests
+from PIL import Image, ImageDraw, ImageFont
 
 CANVAS_W, CANVAS_H = 1280, 960
 TEXT_PADDING_Y = 24
@@ -23,28 +18,22 @@ MIN_FONT = 10
 MIN_LINE_SPACING = 0
 MIN_TEXT_PADDING_Y = 0
 MIN_S = 0.03  # 全局缩放最小值
-ImageFile.LOAD_TRUNCATED_IMAGES = True
 try:
     RESAMPLE = Image.Resampling.BILINEAR
 except AttributeError:
     RESAMPLE = Image.BILINEAR
 MAX_WORKERS = min(4, (os.cpu_count() or 4) * 2)
-IMG_CACHE = os.path.join(file_dir, "_img_cache")
 
-IMG_TAG_RE = re.compile(r'<\s*img\b[^>]*src=["\']([^"\']+)["\'][^>]*>', re.IGNORECASE)
+IMG_TAG_RE = re.compile(r'''(<img\b(?:[^"'>]|"[^"]*"|'[^']*')*>)''', re.I)
+IMG_ATTR_RE = re.compile(r'''([^\s=/>]+)\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)''')
+
+def image_attrs(tag):
+    attrs = {}
+    body = tag[4:-2] if tag.endswith("/>") else tag[4:-1]
+    for name, value in IMG_ATTR_RE.findall(body):
+        attrs[name.lower()] = value[1:-1] if value.startswith(('"', "'")) else value
+    return attrs
 _MEASURE_DRAW = ImageDraw.Draw(Image.new("RGB", (2, 2), "white"))
-
-def clear_folder(folder_path):
-    try:
-        if os.path.isfile(folder_path) or os.path.islink(folder_path):
-            os.unlink(folder_path)
-        elif os.path.isdir(folder_path):
-            shutil.rmtree(folder_path)
-    except Exception as e:
-        print(f"删除 {folder_path} 时发生错误。原因: {e}")
-    os.makedirs(folder_path)
-
-clear_folder(IMG_CACHE)
 
 def text_width(font, text):
     try:
@@ -56,31 +45,39 @@ def text_width(font, text):
             x0, _, x1, _ = _MEASURE_DRAW.textbbox((0, 0), text, font=font)
             return x1 - x0
 
-def fetch_bytes(url, no):
-    p = os.path.join(IMG_CACHE, f"{no}.jpg")
-    if os.path.exists(p):
-        with open(p, "rb") as f:
-            return f.read()
-    resp = requests.get(url, timeout=15, stream=True)
-    resp.raise_for_status()
-    data = resp.content
-    with open(p, "wb") as f:
-        f.write(data)
-    return data
+@lru_cache(maxsize=16)
+def load_image(url):
+    if url.lower().startswith("data:image/"):
+        header, encoded = url.split(",", 1)
+        if not header.lower().endswith(";base64"):
+            raise ValueError("仅支持 base64 编码的内嵌图片")
+        data = base64.b64decode("".join(encoded.split()), validate=True)
+    else:
+        resp = requests.get(url, timeout=15)
+        resp.raise_for_status()
+        data = resp.content
+    # 在缓存前完成解码，下载或解码失败时下次仍会重试。
+    with Image.open(io.BytesIO(data)) as img:
+        if "A" in img.getbands() or "transparency" in img.info:
+            rgba = img.convert("RGBA")
+            background = Image.new("RGB", img.size, "white")
+            background.paste(rgba, mask=rgba.getchannel("A"))
+            return background
+        return img.convert("RGB")
 
 def prefetch_images(urls):
     pool, futs = {}, {}
     if not urls:
         return pool
     with ThreadPoolExecutor(max_workers=MAX_WORKERS) as ex:
-        for idx, u in enumerate(urls):
-            futs[ex.submit(fetch_bytes, u, idx + 1)] = u
+        for u in urls:
+            futs[ex.submit(load_image, u)] = u
         for fu in as_completed(futs):
             u = futs[fu]
             try:
-                pool[u] = Image.open(io.BytesIO(fu.result())).convert("RGB")
+                pool[u] = fu.result()
             except Exception:
-                pool[u] = Image.new("RGB", (1, 1), "white")
+                continue
     return pool
 
 def parse_items(str_list):
@@ -88,17 +85,14 @@ def parse_items(str_list):
     for item in str_list:
         if not item:
             continue
-        s = item.strip()
-        if not s:
-            continue
-        m = IMG_TAG_RE.search(s)
-        if m:
-            if buf:
-                items.append(("text", buf))
-                buf = []
-            items.append(("img", m.group(1)))
-        else:
-            buf.append(s)
+        for index, part in enumerate(IMG_TAG_RE.split(item)):
+            if index % 2:
+                if buf:
+                    items.append(("text", buf))
+                    buf = []
+                items.append(("img", unescape(image_attrs(part).get("src", "")).strip()))
+            elif part.strip():
+                buf.append(part.rstrip())
     if buf:
         items.append(("text", buf))
     return items
@@ -155,7 +149,7 @@ def estimate_with_s(items, imgs, s):
             total_h += h
         else:
             url = payload
-            img = imgs.get(url) or Image.new("RGB", (1, 1), "white")
+            img = imgs[url]
             w0, h0 = img.size
             w_s = max(1, int(round(w0 * s)))
             h_s = max(1, int(round(h0 * s)))
@@ -218,7 +212,7 @@ def render_pre(pre, font, imgs, out_w):
             y += py * 2 + len(lines) * (line_h + ls)
         else:
             _, url, w_s, h_s = e
-            src = imgs.get(url) or Image.new("RGB", (1, 1), "white")
+            src = imgs[url]
             resized = src.resize((w_s, h_s), RESAMPLE)
             x = 0  # 左对齐贴图
             if w_s > out_w:
@@ -227,10 +221,17 @@ def render_pre(pre, font, imgs, out_w):
             y += h_s
     return img
 
-def compose_from_strlist(str_list, out_path):
+def compose_from_strlist(str_list, out_path) -> bool:
+    """保存合成图，返回所有图片是否均成功加载。"""
     items = parse_items(str_list)
-    urls = [p for t, p in items if t == "img"]
+    urls = {p for t, p in items if t == "img"}
     imgs = prefetch_images(urls)
+    complete = len(imgs) == len(urls)
+    if not complete:
+        items = [
+            ("text", ["[图片加载失败]"]) if t == "img" and p not in imgs else (t, p)
+            for t, p in items
+        ]
 
     # 统一比例 s
     s, (font, _, pre, used_w) = find_best_s(items, imgs)
@@ -251,3 +252,4 @@ def compose_from_strlist(str_list, out_path):
         canvas = content
 
     canvas.save(out_path, "JPEG")
+    return complete

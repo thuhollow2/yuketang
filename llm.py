@@ -127,7 +127,14 @@ class LLMManager:
 def vote_answers(answers, problem_type, scores=None):
     if problem_type in (1, 2, 3, 6):
         return best_item(answers, scores)
-    return [best_item([[text] for text in column], scores)[0] for column in zip(*answers)]
+    result = []
+    for column in zip(*answers):
+        # 每空独立投票，缺答时同时去掉对应模型的权重。
+        indices = [i for i, text in enumerate(column) if text]
+        votes = [[column[i]] for i in indices]
+        weights = [scores[i] for i in indices] if scores else None
+        result.append(best_item(votes, weights)[0] if votes else "")
+    return result
 
 def best_item(lst, scoreList=None):
     freq = {}
@@ -183,7 +190,7 @@ def convert_problems_to_query(problems):
                 else:
                     query_part += f"选项{details['option_keys'][index]}参考该页内容,"
             query_part += "你应该从\"" + ",".join(details['option_keys']) + "\"中选出最符合的一个或多个选项"
-            format_part += f"[\"{details['option_keys'][0]}\", \"{details['option_keys'][1]}\"]"
+            format_part += json.dumps(details["option_keys"][:2], ensure_ascii=False)
         elif tp == 3:
             query_part += "投票题,"
             if details.get('body').strip():
@@ -206,11 +213,15 @@ def convert_problems_to_query(problems):
                 query_part += f"题目是\"{details['body'].strip()}\","
             else:
                 query_part += "题目参考该页内容,"
-            if details['num_blanks'] > 1:
+            numbers = details.get("blank_numbers") or range(1, details["num_blanks"] + 1)
+            if details.get("strict_options"):
+                labels = "、".join(f"[填空{i}]" for i in numbers)
+                query_part += f'请按{labels}的顺序逐空回答，无法确定的空请在原位置保留空字符串 ""'
+            elif details['num_blanks'] > 1:
                 query_part += f"你应该在\"[填空1]\"至\"[填空{details['num_blanks']}]\"处填上共{details['num_blanks']}个答案"
             else:
                 query_part += f"你应该在\"[填空1]\"处填上1个答案"
-            format_part += "[" + ", ".join(["\"[填空" + str(i) + "]答案\"" for i in range(1, details['num_blanks'] + 1)]) + "]"
+            format_part += json.dumps([f"[填空{i}]答案" for i in numbers], ensure_ascii=False)
         elif tp == 5:
             query_part += "主观题,"
             if details.get('body').strip():
@@ -255,32 +266,63 @@ def normalize_page_answer(values, problem):
     tp = problem["problemType"]
     if tp in (1, 2, 3, 6):
         options = [key for key in problem["option_keys"] if key in values]
+        # 考试按题缓存，不能把含无效选项的结果截断后当成有效答案。
+        if problem.get("strict_options") and (len(options) != len(values) or (tp in (1, 6) and len(values) != 1)):
+            return []
         if tp in (1, 6):
             return options[:1]
         if tp == 3 and len(options) > problem["pollingCount"]:
             return []
         return options
-    if tp == 4 and len(values) != problem["num_blanks"]:
-        return []
+    if tp == 4:
+        if len(values) != problem["num_blanks"]:
+            return []
+        if problem.get("strict_options"):
+            if any(v is not None and type(v) not in (str, int, float) for v in values):
+                return []
+            blanks = ["" if v is None else str(v).strip() for v in values]
+            return blanks if any(blanks) else []
     if tp == 5 and len(values) != 1:
         return []
     if not all(isinstance(value, str) and value.strip() for value in values):
         return []
     return [value.strip() for value in values]
 
+def parse_answer_candidates(text):
+    decoder = json.JSONDecoder()
+    escapes = re.compile(r'\\["\\nrt]')
+    marked, plain = [], []
+    end = 0
+    for match in re.finditer(r'(~\s*)?\{(?=\s*["\\])', text):
+        if match.start() < end:
+            continue
+        start = match.end() - 1
+        candidate = text[start:]
+        # 部分服务将整段答案又转义了一次。普通 JSON 保留原始转义符。
+        escaped = candidate[1:].lstrip().startswith("\\")
+        if escaped:
+            candidate = escapes.sub(lambda m: json.loads(f'"{m[0]}"'), candidate)
+        try:
+            parsed, length = decoder.raw_decode(candidate)
+        except json.JSONDecodeError:
+            continue
+        end = start + length
+        if escaped:
+            for escape in escapes.finditer(text, start):
+                if escape.start() >= end:
+                    break
+                end += 1
+        if match[1] and candidate[length:].lstrip().startswith("~"):
+            marked.append(parsed)
+        else:
+            plain.append(parsed)
+    return marked or plain
+
 def convert_answer_to_dict(answer, problems):
     if not isinstance(answer, str):
         return {}
-    text = answer.replace('\\"', '"').replace("\\n", " ").replace("\\t", " ").replace("\\r", " ")
-    candidates = re.findall(r'~\s*({.*?})\s*~', text, re.DOTALL)
-    if not candidates:
-        candidates = re.findall(r'({.*?})', text, re.DOTALL)
     answers = {page: [] for page in problems}
-    for candidate in candidates:
-        try:
-            parsed = json.loads(candidate)
-        except ValueError:
-            continue
+    for parsed in parse_answer_candidates(answer):
         for page, problem in problems.items():
             values = normalize_page_answer(parsed.get(str(page)), problem)
             if values:

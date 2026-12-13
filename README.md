@@ -3,6 +3,8 @@
 <details>
 <summary><code>Android</code>（<a href="https://github.com/thuhollow2/yuketang/releases/latest">可直接安装软件“雨课堂助手”</a>）</summary>
 
+雨课堂助手每次冷启动时会静默检查更新。若有新版本，点击首页“服务状态”右侧的版本提示，即可在浏览器中打开 GitHub 最新发布页。
+
 ## 安装 Termux
 
 Termux 是一个面向 Android 的开源终端仿真器和 Linux 环境应用。它通过应用包管理系统提供了一系列 Unix 软件包，可以直接在 Android 设备上运行，详细介绍及安装方法移步[官网](https://termux.dev/cn/index.html)，使用需要一定 Linux 基础
@@ -98,12 +100,14 @@ python main.py
                 "enabled": false,
                 "domain": "www.yuketang.cn",
                 "lesson": {
-                    "classroomWhiteList": [],
-                    "classroomBlackList": ["未央.机器学习", "未央.深度学习"],
+                    "classroomWhiteList": ["未央.机器学习", "未央.深度学习"],
+                    "classroomBlackList": [],
                     "classroomStartTimeDict": {
                         "未央.机器学习": {"1": "08:00", "2": "13:30"},
                         "未央.深度学习": {"1": "13:30"}
                     },
+                    "locationCheckin": false,
+                    "autoReadAnnouncements": false,
                     "llm": false,
                     "an": false,
                     "ppt": false,
@@ -125,12 +129,14 @@ python main.py
                 "enabled": false,
                 "domain": "www.yuketang.cn",
                 "lesson": {
-                    "classroomWhiteList": [],
-                    "classroomBlackList": ["未央.机器学习", "未央.深度学习"],
+                    "classroomWhiteList": ["未央.机器学习", "未央.深度学习"],
+                    "classroomBlackList": [],
                     "classroomStartTimeDict": {
                         "未央.机器学习": {"1": "08:00", "2": "13:30"},
                         "未央.深度学习": {"1": "13:30"}
                     },
+                    "locationCheckin": false,
+                    "autoReadAnnouncements": false,
                     "llm": false,
                     "an": false,
                     "ppt": false,
@@ -467,11 +473,13 @@ python main.py
 
  - 课堂签到方式为通过“正在上课”提示进入课堂，不支持动态二维码签到
 
+ - 位置签到使用签到会话返回的地点信息自动签到
+
  - 答案已无法从雨课堂前端获取，支持使用**大语言模型**生成
 
  - 自动答题支持单选题、多选题、投票题、填空题、主观题和判断题
 
- - 若课堂自动答题未获取到答案，将提交默认答案（可修改[此处](yuketang.py#L937-L950)）
+ - 课堂自动答题未获取到答案时，使用 [yuketang.py](yuketang.py) 中 `answer_lesson()` 的默认答案。
 
  - 考试自动答题，指程序检测到用户已开始考试时，将生成或同步答案并上传至考试系统缓存；其并非正式提交，需用户手动提交试卷或考试截止自动提交试卷
 
@@ -524,15 +532,23 @@ python main.py
 
    - <code>classroomWhiteList</code>
 
-   班级白名单。记录班级名，班级名采用完全匹配，优先级低于黑名单，为空时不启用
+   班级白名单。记录班级名，按班级名完全匹配，优先级低于黑名单，为空时不启用
 
    - <code>classroomBlackList</code>
 
-   班级黑名单。记录班级名，班级名采用完全匹配，优先级高于白名单，为空时不启用
+   班级黑名单。记录班级名，按班级名完全匹配，优先级高于白名单，为空时不启用
 
    - <code>classroomStartTimeDict</code>
 
    班级星期内各日最早进入时间。班级名采用完全匹配；使用指定时区，周一-周日对应 `1 - 7`，时间格式为 `HH:MM`；当日时间值不为空且此时早于该值不签到，数字或时间为空不启用
+
+   - <code>locationCheckin</code>
+
+   是否自动位置签到
+
+   - <code>autoReadAnnouncements</code>
+
+   是否自动阅读未读公告。启用后，程序首次启动检查一次，之后每 10 分钟检查一次
 
    - <code>llm</code>
 
@@ -554,7 +570,7 @@ python main.py
 
    - <code>classroomWhiteList</code>
 
-   班级白名单。记录班级名，优先级低于黑名单，班级名采用完全匹配，为空时表示不启用考试答题功能
+   考试班级白名单，按班级名完全匹配。留空时关闭考试功能
 
    - <code>llm</code>
 
@@ -570,11 +586,11 @@ python main.py
 
    - <code>isMaster</code>
 
-   是否为主控用户，主控用户答题时，所有使能从控用户将同步提交相同答案
+   是否作为主控用户，提供同场考试的作答。多个主控按账号在配置文件中的顺序优先
 
    - <code>isSlave</code>
 
-   是否为从控用户，从控用户将同步主控用户的答案
+   是否作为从控用户，从控用户将同步主控用户的答案
 
    - <code>x_access_token</code>
 

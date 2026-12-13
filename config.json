@@ -6,12 +6,14 @@
                 "enabled": false,
                 "domain": "www.yuketang.cn",
                 "lesson": {
-                    "classroomWhiteList": [],
-                    "classroomBlackList": ["未央.机器学习", "未央.深度学习"],
+                    "classroomWhiteList": ["未央.机器学习", "未央.深度学习"],
+                    "classroomBlackList": [],
                     "classroomStartTimeDict": {
                         "未央.机器学习": {"1": "08:00", "2": "13:30"},
                         "未央.深度学习": {"1": "13:30"}
                     },
+                    "locationCheckin": false,
+                    "autoReadAnnouncements": false,
                     "llm": false,
                     "an": false,
                     "ppt": false,
@@ -33,12 +35,14 @@
                 "enabled": false,
                 "domain": "www.yuketang.cn",
                 "lesson": {
-                    "classroomWhiteList": [],
-                    "classroomBlackList": ["未央.机器学习", "未央.深度学习"],
+                    "classroomWhiteList": ["未央.机器学习", "未央.深度学习"],
+                    "classroomBlackList": [],
                     "classroomStartTimeDict": {
                         "未央.机器学习": {"1": "08:00", "2": "13:30"},
                         "未央.深度学习": {"1": "13:30"}
                     },
+                    "locationCheckin": false,
+                    "autoReadAnnouncements": false,
                     "llm": false,
                     "an": false,
                     "ppt": false,

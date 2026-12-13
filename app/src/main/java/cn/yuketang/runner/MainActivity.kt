@@ -1,6 +1,7 @@
 ﻿package cn.yuketang.runner
 
 import android.Manifest
+import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.ContentValues
@@ -43,6 +44,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.OpenInNew
 import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.Share
@@ -71,6 +73,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshots.SnapshotStateList
@@ -95,7 +98,9 @@ import java.io.FileOutputStream
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 import androidx.core.content.FileProvider
 
 private val Background = Color(0xFFF5F7FB)
@@ -206,6 +211,9 @@ private enum class ConfigTab(val label: String) {
 @Composable
 private fun RunnerApp(homeDir: File, onStart: () -> Unit, onStop: () -> Unit) {
     var selectedTab by remember { mutableStateOf(Tab.Home) }
+    val update by produceState<String?>(initialValue = null) {
+        value = withContext(Dispatchers.IO) { availableUpdate }
+    }
 
     Column(modifier = Modifier.fillMaxSize()) {
         Column(
@@ -226,7 +234,7 @@ private fun RunnerApp(homeDir: File, onStart: () -> Unit, onStop: () -> Unit) {
                 .padding(16.dp),
         ) {
             when (selectedTab) {
-                Tab.Home -> HomeScreen(homeDir, onStart, onStop, onEditConfig = { selectedTab = Tab.Config })
+                Tab.Home -> HomeScreen(homeDir, update, onStart, onStop, onEditConfig = { selectedTab = Tab.Config })
                 Tab.Config -> ConfigScreen(homeDir)
                 Tab.Logs -> LogsScreen(homeDir)
                 Tab.Files -> FilesScreen(homeDir)
@@ -251,7 +259,7 @@ private fun RunnerApp(homeDir: File, onStart: () -> Unit, onStop: () -> Unit) {
 }
 
 @Composable
-private fun HomeScreen(homeDir: File, onStart: () -> Unit, onStop: () -> Unit, onEditConfig: () -> Unit) {
+private fun HomeScreen(homeDir: File, update: String?, onStart: () -> Unit, onStop: () -> Unit, onEditConfig: () -> Unit) {
     var status by remember { mutableStateOf(JSONObject()) }
     var qrRefreshTick by remember { mutableStateOf(0L) }
 
@@ -285,6 +293,17 @@ private fun HomeScreen(homeDir: File, onStart: () -> Unit, onStop: () -> Unit, o
                 Column(modifier = Modifier.weight(1f)) {
                     Text("服务状态", color = Muted, fontSize = 13.sp)
                     Text(stateLabel(state), color = statusColor(state), fontSize = 28.sp, fontWeight = FontWeight.Bold)
+                }
+                if (update != null) {
+                    val context = LocalContext.current
+                    TextButton(
+                        onClick = { openLatestRelease(context) },
+                        colors = ButtonDefaults.textButtonColors(containerColor = Primary.copy(alpha = 0.1f), contentColor = Primary),
+                    ) {
+                        Text("发现新版本 $update", fontWeight = FontWeight.Bold)
+                        Spacer(Modifier.width(6.dp))
+                        Icon(Icons.AutoMirrored.Outlined.OpenInNew, contentDescription = "在浏览器中打开", modifier = Modifier.size(16.dp))
+                    }
                 }
             }
             Spacer(Modifier.height(14.dp))
@@ -1136,6 +1155,8 @@ private fun UserDialog(
     val lessonStartTimeItems = remember(initialUser?.toString()) { lesson.optJSONObject("classroomStartTimeDict").toMutableScheduleList() }
     var lessonLlm by remember(initialUser?.toString()) { mutableStateOf(lesson.optBoolean("llm", true)) }
     var lessonAn by remember(initialUser?.toString()) { mutableStateOf(lesson.optBoolean("an", false)) }
+    var lessonLocation by remember(initialUser?.toString()) { mutableStateOf(lesson.optBoolean("locationCheckin", false)) }
+    var lessonAutoRead by remember(initialUser?.toString()) { mutableStateOf(lesson.optBoolean("autoReadAnnouncements", false)) }
     var lessonPpt by remember(initialUser?.toString()) { mutableStateOf(lesson.optBoolean("ppt", true)) }
     var lessonSi by remember(initialUser?.toString()) { mutableStateOf(lesson.optBoolean("si", true)) }
     val examWhiteItems = remember(initialUser?.toString()) { exam.optJSONArray("classroomWhiteList").toMutableStringList() }
@@ -1174,6 +1195,8 @@ private fun UserDialog(
                         .put("classroomWhiteList", lessonWhiteItems.toJsonArray())
                         .put("classroomBlackList", lessonBlackItems.toJsonArray())
                         .put("classroomStartTimeDict", lessonStartTimeItems.toJsonObject())
+                        .put("locationCheckin", lessonLocation)
+                        .put("autoReadAnnouncements", lessonAutoRead)
                         .put("llm", lessonLlm)
                         .put("an", lessonAn)
                         .put("ppt", lessonPpt)
@@ -1202,6 +1225,8 @@ private fun UserDialog(
         ScheduleEditor("上课时间", lessonStartTimeItems)
         SwitchRow("课程启用 LLM", lessonLlm) { lessonLlm = it }
         SwitchRow("课程自动答题", lessonAn) { lessonAn = it }
+        SwitchRow("自动位置签到", lessonLocation) { lessonLocation = it }
+        SwitchRow("自动已读公告", lessonAutoRead) { lessonAutoRead = it }
         SwitchRow("下载 PPT", lessonPpt) { lessonPpt = it }
         SwitchRow("推送当前页", lessonSi) { lessonSi = it }
         HorizontalDivider()
@@ -2111,6 +2136,18 @@ private fun deleteServiceTokenFiles(homeDir: File, name: String) {
         File(tokenDir(homeDir), "access_token_fs_${safe}.txt"),
     ).forEach {
         if (it.exists()) it.delete()
+    }
+}
+
+private fun openLatestRelease(context: Context) {
+    val intent = Intent(Intent.ACTION_VIEW, Uri.parse(LATEST_RELEASE_URL)).apply {
+        // Resolve a browser even if the GitHub app handles github.com links.
+        selector = Intent(Intent.ACTION_VIEW, Uri.parse("https://")).addCategory(Intent.CATEGORY_BROWSABLE)
+    }
+    try {
+        context.startActivity(intent)
+    } catch (_: ActivityNotFoundException) {
+        Toast.makeText(context, "未找到可用的浏览器", Toast.LENGTH_SHORT).show()
     }
 }
 

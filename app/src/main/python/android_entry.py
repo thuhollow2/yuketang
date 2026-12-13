@@ -224,16 +224,13 @@ async def _run_forever():
         _log("Runner did not start: no enabled users")
         _log("Runner 结束")
         return
-    ykt_mod.exam_answer_cache = {ykt.idx: {} for ykt in ykts}
     _write_status("running", "Runner started", len(ykts))
     _log(f"Runner started with {len(ykts)} enabled user(s)")
+    sync_tasks = {}
     while not _stop_requested:
         _migrate_runtime_files(_home, data_dir)
         _write_status("running", "Checking users", len(ykts))
-        await asyncio.gather(
-            *(ykt_mod._handle_ykt_one(ykt) for ykt in ykts),
-            return_exceptions=True,
-        )
+        await ykt_mod._handle_ykt_round(ykts, sync_tasks)
         _migrate_runtime_files(_home, data_dir)
         _write_status("running", "Sleeping", len(ykts))
         for _ in range(30):

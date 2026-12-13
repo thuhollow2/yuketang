@@ -1,4 +1,5 @@
 import requests
+import hashlib
 import json
 import os
 import re
@@ -8,6 +9,7 @@ import freetype
 import math
 import qrcode
 from html import unescape
+from unicodedata import normalize
 from PIL import Image, ImageDraw, ImageFont
 from datetime import datetime, timedelta
 from email.utils import parsedate_to_datetime
@@ -15,6 +17,7 @@ from tempfile import NamedTemporaryFile
 from pytz import timezone
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from collections import Counter
+from draw import compose_from_strlist, IMG_TAG_RE, image_attrs
 
 current_dir = os.path.dirname(os.path.abspath(__file__))
 home_dir = os.environ.get("YUKETANG_HOME", current_dir)
@@ -236,11 +239,17 @@ def format_json_to_text(json_data, list_data):
     return text_result
 
 def convert_body_to_text(body, img=False):
+    def image(match):
+        tag = match.group()
+        attrs = image_attrs(tag)
+        if "kfformula" in attrs.get("class", "").split() and attrs.get("data-latex"):
+            return "$" + attrs["data-latex"] + "$"
+        return re.sub(r"[\r\n]+", " ", tag) if img else ""
+
     text = re.sub(r'^<div class="custom_ueditor_cn_body">|</div>$', r'', body)
     text = re.sub(r'<audio.*?</audio>', r'\r', text)
-    text = re.sub(r'<img class="kfformula".*?data-latex="(.*?)".*?/>', r'$\1$', text)
-    if not img: text = re.sub(r'<img .*?/>', r'', text)
-    text = re.sub(r'<pre[^>]*>(.*?)</pre>', r'\1', text)
+    text = IMG_TAG_RE.sub(image, text)
+    text = re.sub(r'</?pre\b[^>]*>', '', text)
     text = re.sub(r'<span[^>]*>|</span>|<strong>|</strong>|<em>|</em>|&#8203;', r'', text)
     text = re.sub(r'<p[^>]*>|</p>|<br/>', r'\r', text)
     text = re.sub(r'[\n\r]+', r'\r', text)
@@ -248,6 +257,212 @@ def convert_body_to_text(body, img=False):
     text = unescape(text).replace('\xa0', ' ')
     if img and text.startswith('<img'): text = '\r' + text
     return text
+
+EXAM_TYPE_NAMES = {1: "单选题", 2: "多选题", 3: "投票题", 4: "填空题", 5: "主观题", 6: "判断题"}
+
+def exam_digest(value):
+    raw = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
+    return hashlib.sha256(raw.encode()).hexdigest()
+
+def read_json(path):
+    try:
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (FileNotFoundError, UnicodeError, json.JSONDecodeError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+def write_json(path, data):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp.replace(path)
+
+def paper_questions(data):
+    """两种卷型统一展开。只提取题面，保留原始 HTML、选项顺序和编号。"""
+    rows = data.get("problems") or []
+    groups = rows if data.get("has_problem_dict") else [{"problems": rows}]
+    for group in groups:
+        title = group.get("title") or ""
+        materials = [s for s in (title, group.get("description"), group.get("Body"))
+                     if s and not re.fullmatch(r"第[一二三四五六七八九十百\d]+大题", s.strip())]
+        for p in group.get("problems") or []:
+            options = p.get("Options") or []
+            q = {
+                "GroupBody": "\n".join(dict.fromkeys(materials)),
+                "Body": p.get("Body") or "",
+                "Version": p.get("Version"), "TypeRenameText": p.get("TypeRenameText") or "",
+                "Options": [{"key": o.get("key"), "value": str(o["value"]) if o.get("value") is not None else ""}
+                            for o in options if isinstance(o, dict)],
+            }
+            try:
+                q["ProblemType"] = int(p.get("ProblemType") or 0)
+                if q["ProblemType"] == 3:
+                    count = p.get("PollingCount")
+                    q.update(PollingCount=int(count) if count is not None else 1, voteMode=p.get("voteMode"))
+            except (ValueError, TypeError):
+                q["ProblemType"] = 0
+            if len(options) != len(q["Options"]):
+                q["ProblemType"] = 0
+            if q["ProblemType"] == 4:
+                q["Blanks"] = [{k: b[k] for k in ("Num", "CaseSensitive", "FuzzyMatch") if k in b}
+                               if isinstance(b, dict) else {} for b in p.get("Blanks") or []]
+                q["OrderInsensitive"] = p.get("OrderInsensitive", False)
+            if q["ProblemType"] == 5 and p.get("AllowResults"):
+                q["AllowResults"] = p["AllowResults"]
+            yield p, q, title
+
+def blank_numbers(q):
+    return [int(b["Num"]) if str(b.get("Num")).isdecimal() else i
+            for i, b in enumerate(q.get("Blanks", []), 1)]
+
+def question_key(q):
+    # 只对用于比较的副本排序，绝不改写首次收到的题面。
+    identity = q.copy()
+    identity.pop("Version", None)  # 版本留作核对，指纹只取实际题面。
+    if q["ProblemType"] not in EXAM_TYPE_NAMES:
+        return None
+    opts = q["Options"]
+    keys = [o["key"] for o in opts]
+    if q["ProblemType"] in (1, 2, 3, 6):
+        if not keys or any(not isinstance(k, str) or not k.strip() for k in keys) or len(set(keys)) != len(keys):
+            return None
+    if q["ProblemType"] == 4 and not q["Blanks"]:
+        return None
+    if q["ProblemType"] == 5 and "text" not in identity.pop("AllowResults", ["text"]):
+        return None
+    if q["ProblemType"] == 6:
+        identity["Options"] = sorted((o["key"], o["value"]) for o in opts)
+    elif q["ProblemType"] in (1, 2, 3):
+        values = [o["value"] for o in opts]
+        def visible(html):
+            return normalize("NFKC", unescape(re.sub(r"<[^>]+>", " ", html)))
+
+        options = "\n".join(map(visible, values))
+        stem = visible("\n".join([q["GroupBody"], q["TypeRenameText"], q["Body"]]))
+        text = stem + "\n" + options
+        # 数值范围和单位会出现在理工科题干中，例如“100℃以上”“2 A”。
+        text = re.sub(r"(\d)\s*(?:°[CF]|[%度岁元]|[a-zA-Z]+)?\s*以[上下]", r"\1", text)
+        reference = r"(?:[均皆都全]|所有|[各选]项|说法|答案|[一二两三四五六七八九十\d]+\s*[个项])"
+        relative = (rf"(?:以上|上述)\s*{reference}"
+                    r"|(?:最后|倒数第?|第|前|后)\s*[一二两三四五六七八九十\d]+\s*[个项条]"
+                    r"|最后(?:的)?(?:选项|一项)|(?:all|none) of the above|\b(?:first|last|previous|next) (?:option|choice)\b")
+        if not all(v.strip() for v in values) or len(set(values)) != len(values) or re.search(relative, text, re.I):
+            return exam_digest(identity)
+        if re.search(r"以下\s*" + reference, options):
+            return exam_digest(identity)
+        # 单个编号可独立出现。多个字母连写时，只在选项内容或明确引用中识别。
+        text = re.sub(r"(?<=\d)[ \t]*A(?![a-zA-Z])|°[ \t]*[CF]", "", text)
+        words = re.findall(r"(?<![a-zA-Z\d])[A-Z](?![a-zA-Z\d])", text)
+        words += re.findall(r"(?:选项|[选取]|答案[为是]?|options?\b)\s*([A-Z]{2,})(?![a-zA-Z])", text, re.I)
+        words += re.findall(r"(?<![a-zA-Z\d])([A-Z]{2,})\s*(?:选项|正确|错误|[两三四五\d]项|[项均都皆全对错和与])", text)
+        words += [v.strip() for v in text.splitlines() if re.fullmatch(r"[A-Z]{2,}", v.strip())]
+        refers = any(word in keys or (len(set(word)) == len(word) and set(word).issubset(keys)) for word in words)
+        identity["Options"] = sorted(zip(keys, values)) if refers else sorted(values)
+    return exam_digest(identity)
+
+def option_map(source, target):
+    """把同一道题的源选项编号映射到目标编号。"""
+    if {o["key"]: o["value"] for o in source} == {o["key"]: o["value"] for o in target}:
+        return {o["key"]: o["key"] for o in source}
+    by_value = {o["value"]: o["key"] for o in target}
+    if len(by_value) != len(source) or len(source) != len(target):
+        raise ValueError("选项无法唯一对应")
+    return {o["key"]: by_value[o["value"]] for o in source}
+
+def exam_problem(q, images=False):
+    def text(s):
+        return convert_body_to_text(s, images)
+    return {
+        "problemType": q["ProblemType"],
+        "body": "\r".join(filter(None, map(text, (q["GroupBody"], q["TypeRenameText"], q["Body"])))),
+        "option_keys": [o["key"] for o in q["Options"]],
+        "option_values": [text(o["value"]) for o in q["Options"]],
+        "num_blanks": len(q.get("Blanks", [])),
+        "blank_numbers": blank_numbers(q),
+        "strict_options": True,
+        "pollingCount": q.get("PollingCount", 1),
+    }
+
+def question_lines(page, q, images=False):
+    p = exam_problem(q, images)
+    title = f"第{page}题 {EXAM_TYPE_NAMES.get(q['ProblemType'], '其它题型')}"
+    if p["problemType"] == 3:
+        title += f" 最多投票{p['pollingCount']}项"
+    lines = [title, *p["body"].split("\r")]
+    for k, v in zip(p["option_keys"], p["option_values"]):
+        lines.extend(f"- {k}: {v}".split("\r"))
+    return lines
+
+def render_questions(folder, questions, pdf, *, batch=False, notify=print):
+    pages = {}
+    for key, q in questions.items():
+        page = len(pages) + 1
+        image = folder / f"raw_{page}.jpg"
+        lines = question_lines(page, q, True)
+        complete = compose_from_strlist(lines, image)
+        if not complete and batch:
+            complete = compose_from_strlist(lines, image)
+        if not complete:
+            if batch:
+                image.unlink(missing_ok=True)
+                continue
+            notify(f"试卷第 {page} 题图片不完整，已在个人 PDF 中标注")
+        pages[page] = key
+    if pages:
+        images_to_pdf(folder, pdf)
+    return pages
+
+def has_answer(value):
+    if isinstance(value, dict):
+        return any(map(has_answer, value.values()))
+    if isinstance(value, list):
+        return any(map(has_answer, value))
+    if type(value) in (int, float):
+        return True
+    return bool(value.strip()) if isinstance(value, str) else bool(value)
+
+def map_answer(item, values, *, reverse=False):
+    tp = item["problemType"]
+    if tp in (1, 2, 3, 6):
+        mapping = item["options"]
+        if reverse:
+            mapping = {v: k for k, v in mapping.items()}
+        if not isinstance(values, list) or not values or not all(isinstance(k, str) and k in mapping for k in values):
+            return None
+        limit = {1: 1, 6: 1, 3: item.get("limit", 1)}.get(tp, len(mapping))
+        if len(set(values)) != len(values) or len(values) > limit:
+            return None
+        return [mapping[k] for k in values]
+    if tp == 4:
+        numbers = item.get("blank_numbers") or range(1, item["blanks"] + 1)
+        if isinstance(values, dict):
+            values = [values.get(str(i), values.get(i)) for i in numbers]
+        if isinstance(values, list):
+            filled = {str(i): v for i, v in zip(numbers, values)
+                      if (isinstance(v, str) and v.strip()) or type(v) in (int, float)}
+            return filled or None
+    if tp == 5:
+        if isinstance(values, dict):
+            values = values.get("content")
+        if isinstance(values, list) and len(values) == 1:
+            values = values[0]
+        if isinstance(values, str) and values.strip():
+            return {"content": values, "attachments": {"filelist": []}}
+
+def synced_answer(item, masters, current):
+    # 本人作答使用本卷编号，先还原到首次题面，再和其他主控一起按优先级取值。
+    blanks = {}
+    for master in masters:
+        if master is None:
+            answer = map_answer(item, current, reverse=True)
+        else:
+            answer = master.get(item["sync_key"])
+        if not answer: continue
+        if item["problemType"] != 4:
+            return map_answer(item, answer)
+        for number, text in answer.items():
+            blanks.setdefault(number, text)
+    return blanks or None
 
 async def recv_json(websocket):
     server_response = await websocket.recv()
