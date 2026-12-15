@@ -6,14 +6,22 @@ import os
 import time
 import re
 import ast
+import uuid
+import math
+import shutil
 from pathlib import Path
+from threading import Event
 from tempfile import TemporaryDirectory
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from functools import partial
+from html import escape
 from datetime import datetime
+from urllib.parse import urlparse
 from weakref import WeakValueDictionary
 from random import randint
 from send import SendManager
-from llm import LLMManager, models as llm_models, normalize_page_answer
+from llm import LLMManager, models as llm_models, model_pdf_path, normalize_page_answer
 from util import *
 
 current_dir = os.path.dirname(os.path.abspath(__file__))
@@ -34,6 +42,35 @@ with open('config.json', 'r', encoding='utf-8') as f:
 timeout = config['yuketang']['timeout']
 users = config['yuketang']['users']
 
+def _online_rate_limited(exc):
+    return isinstance(exc, requests.HTTPError) and exc.response is not None and exc.response.status_code == 429
+
+def _online_read_pages(readPages, total):
+    if readPages is not None and not readPages.issubset(range(total)):
+        raise ValueError("阅读页码超出课件范围")
+    return readPages
+
+def _online_status(details, readPages, confirmed, answered, results):
+    _, _, _, total, pages, media, problems, slides = details
+    if readPages is None:
+        status = "服务端已标记完成"
+    else:
+        for i in media.keys() - readPages:
+            results.setdefault(i, "媒体页未确认")
+        for i in pages - readPages:
+            results[i] = "普通页未确认"
+        status = (f"已读 {len(readPages)}/{total} 页，普通页 {len(pages & readPages)}/{len(pages)}，"
+                  f"媒体页 {len(confirmed & readPages)}/{len(media)}")
+        waiting = answered - readPages
+        if waiting:
+            status = (f"已处理 {len(readPages | answered)}/{total} 页（{len(waiting)} 页已作答待同步），"
+                      f"服务端{status}")
+    if slides:
+        status += f"，问题页已作答 {len(answered)}/{len(problems)}"
+    elif problems:
+        status += f"，问题页跳过 {len(problems)}"
+    return status
+
 _FETCH_LOCKS: dict[int, WeakValueDictionary] = {}
 
 def _get_fetch_lock(att, index):
@@ -50,8 +87,15 @@ def _get_fetch_lock(att, index):
 
     return lock
 
-_exam_tasks = {}
-_exam_retry_after = {}
+_model_tasks = {}
+_model_retry_after = {}
+
+async def _sleep_until_next(nextCheck, interval):
+    now = time.monotonic()
+    while nextCheck <= now:
+        nextCheck += interval
+    await asyncio.sleep(nextCheck - now)
+    return nextCheck
 
 class yuketang:
     def __init__(self, yt_config, idx):
@@ -64,50 +108,57 @@ class yuketang:
         self.lessonIdDict = {}
         self.examIdDict = {}
         self.courseList = []
-        self.announcementTask = None
+        self.courseListFailed = False
+        self.lessonTasks = {}
         self.poll_task = None
         self.poll_started = False
         self.poll_authenticated = False
         self.checking_classes = set()
         self.failed_classes = set()
         self.pending_exams = set()
+        self.onlineLearningExecutor = ThreadPoolExecutor(max_workers=1)
+        self.onlineLearningRetryUntil = 0.0
+        self.cardsHistory = {}
         self.name = yt_config['name']
         self.domain = yt_config['domain']
         self.services = yt_config.get('services', [])
         self.lessonConfig = {
-            **{
-                "classroomWhiteList": [],
-                "classroomBlackList": [],
-                "classroomStartTimeDict": {},
-                "locationCheckin": False,
-                "autoReadAnnouncements": False,
-                "llm": False,
-                "an": False,
-                "ppt": False,
-                "si": False,
-            },
-            **yt_config.get("lesson", {})
+            "classroomWhiteList": [],
+            "classroomBlackList": [],
+            "classroomStartTimeDict": {},
+            "autoLocationCheckin": False,
+            "autoReadAnnouncements": False,
+            "autoOnlineLearning": False,
+            "useAI": False,
+            "autoSubmitAnswers": False,
+            "sendSlides": False,
+            "notifySlideChanges": False,
+            **yt_config.get("lesson", {}),
         }
         self.examConfig = {
-            **{
-                "classroomWhiteList": [],
-                "llm": False,
-                "an": False,
-                "paper": False,
-                "isMaster": False,
-                "isSlave": False,
-                "x_access_token": ""
-            },
-            **yt_config.get("exam", {})
+            "classroomWhiteList": [],
+            "useAI": False,
+            "autoSubmitAnswers": False,
+            "sendPaper": False,
+            "isMaster": False,
+            "isSlave": False,
+            "x_access_token": "",
+            **yt_config.get("exam", {}),
         }
         self.otherConfig = {
-            **{
-                "classroomCodeList": []
-            },
-            **yt_config.get("other", {})
+            "classroomCodeList": [],
+            **yt_config.get("other", {}),
         }
         self.msgmgr = SendManager(f"[{self.name}]\n", self.services)
         self.ua = "Mozilla/5.0 (Linux; Android 6.0; Nexus 5 Build/MRA58N) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Mobile Safari/537.36"
+
+    def reset_lesson_state(self):
+        self.courseList = []
+        self.courseListFailed = False
+        self.cardsHistory.clear()
+        task = self.lessonTasks.pop("autoOnlineLearning", None)
+        if task:
+            task.cancel()
 
     async def get_cookie(self):
         flag = 0
@@ -116,7 +167,10 @@ class yuketang:
         def read_cookie():
             with open(cookie_filename, "r", encoding="utf-8") as f:
                 lines = f.readlines()
-            self.cookie = lines[0].strip()
+            cookie = lines[0].strip()
+            if self.cookie != cookie:
+                self.reset_lesson_state()
+            self.cookie = cookie
             self.cookieTime = convert_date(int(lines[1].strip())) if len(lines) > 1 else ''
             self.username = lines[2].strip() if len(lines) > 2 else ''
             self.msgmgr = SendManager(f"[{self.name}] {self.username}\n", self.services)
@@ -196,6 +250,7 @@ class yuketang:
             print(f"登录失败: {e}")
             return
         cookies = res.cookies
+        self.reset_lesson_state()
         self.cookie = ""
         for k, v in cookies.items():
             self.cookie += f'{k}={v};'
@@ -428,11 +483,16 @@ class yuketang:
             "Content-Type": "application/json; charset=utf-8",
             "cookie": self.cookie
         }
-        try:
-            courseList = requests.get(url, headers=headers, timeout=timeout).json()['data']['list']
-            return courseList
-        except:
-            return []
+        response = requests.get(url, headers=headers, timeout=timeout)
+        response.raise_for_status()
+        return response.json()['data']['list']
+
+    def get_lesson_courses(self, courseList):
+        whitelist = self.lessonConfig["classroomWhiteList"]
+        blacklist = self.lessonConfig["classroomBlackList"]
+        return [course for course in courseList
+                if course.get("name") and (not whitelist or course["name"] in whitelist)
+                and course["name"] not in blacklist]
 
     def get_announcement_page(self, classroomId, page):
         url = f"https://{self.domain}/v2/api/web/logs/learn/{classroomId}"
@@ -522,12 +582,8 @@ class yuketang:
         )
 
     def read_unread_announcements(self, courseList):
-        whitelist = self.lessonConfig["classroomWhiteList"]
-        blacklist = self.lessonConfig["classroomBlackList"]
-        for course in courseList:
+        for course in self.get_lesson_courses(courseList):
             name = course.get("name")
-            if not name or (whitelist and name not in whitelist) or name in blacklist:
-                continue
             try:
                 announcements = self.get_announcements(course["classroom_id"])
                 if not announcements:
@@ -548,11 +604,561 @@ class yuketang:
             except Exception as exc:
                 await asyncio.to_thread(self.msgmgr.sendMsg, f"公告检查失败: {exc}")
 
-            # 按首次检查时间计时，跳过上次扫描期间错过的轮次。
-            now = time.monotonic()
-            while nextCheck <= now:
-                nextCheck += 10 * 60
-            await asyncio.sleep(nextCheck - now)
+            nextCheck = await _sleep_until_next(nextCheck, 10 * 60)
+
+    async def _online_call(self, func, *args):
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(self.onlineLearningExecutor, partial(func, *args))
+
+    def _pause_online_learning(self, response):
+        retry = response.headers.get("Retry-After", "")
+        delay = max(600, int(retry)) if retry.isdecimal() else 600
+        self.onlineLearningRetryUntil = time.monotonic() + delay
+
+    def get_online_data(self, path, **params):
+        response = requests.get(
+            f"https://{self.domain}/v2/api/web/{path}", params=params,
+            headers={"User-Agent": self.ua, "cookie": self.cookie}, timeout=timeout,
+        )
+        response.raise_for_status()
+        result = response.json()
+        if result.get("errcode", 0) != 0 or not result.get("data"):
+            raise ValueError(result.get("errmsg") or "未返回课件数据")
+        return result["data"]
+
+    def get_online_activities(self, classroomId):
+        cookie = self.cookie
+        seen = set()
+        page = 0
+        while self.cookie == cookie:
+            data = self.get_online_data(f"logs/learn/{classroomId}", actype=-1, page=page, offset=100, sort=-1)
+            previous = len(seen)
+            for row in data["activities"]:
+                if not isinstance(row, dict):
+                    continue
+                key = str(row.get("id") or (row.get("type"), row.get("courseware_id"), row.get("title")))
+                if key in seen:
+                    continue
+                seen.add(key)
+                # TODO: 批量发布、图文、视频、讨论、作业、音频（15、16、17、18、19、30）。
+                if row.get("type") == 2 and row.get("courseware_id"):
+                    yield row
+            if not data["has_more"]:
+                return
+            if len(seen) == previous:
+                raise RuntimeError("线上学习分页没有前进")
+            page += 1
+
+    def get_read_pages(self, classroomId, cardsId):
+        depth = self.get_online_data("cards/view_depth", classroom_id=classroomId, cards_id=cardsId)
+        if depth.get("finish_time") and depth["finish_time"] != "0":
+            return
+        detail = depth.get("depth_detail")
+        if not isinstance(detail, list) or any(not str(i).isdecimal() for i in detail):
+            raise ValueError("未返回有效阅读进度")
+        readPages = set(map(int, detail))
+        if int(depth.get("depth", len(readPages))) != len(readPages):
+            raise ValueError("阅读进度与明细不一致")
+        return readPages
+
+    def get_cards_slides(self, classroomId, cardsId):
+        cards = self.get_online_data(f"cards/detlist/{cardsId}", classroom_id=classroomId)
+        slides = cards["Slides"]
+        if not slides:
+            raise ValueError("课件页数为空")
+        indexed = {int(s.get("PageIndex", i)) - 1: s for i, s in enumerate(slides, 1)}
+        if indexed.keys() != set(range(len(slides))):
+            raise ValueError("课件页码异常")
+        # 汇总只包含问题页，不能直接按数组下标与课件对齐。
+        for record in cards.get("problem_results") or []:
+            page = (record.get("slide") or {}).get("PageIndex")
+            if not page: continue
+            slide = indexed.get(int(page) - 1)
+            if slide and str((slide.get("Problem") or {}).get("ProblemID")) == str(record.get("id")):
+                slide["cards_result"] = record
+        return [indexed[i] for i in range(len(slides))]
+
+    def get_unread_pages(self, classroomId, cardsId):
+        cookie = self.cookie
+        readPages = self.get_read_pages(classroomId, cardsId)
+        if readPages is None or self.cookie != cookie:
+            return
+        slides = self.get_cards_slides(classroomId, cardsId)
+        _online_read_pages(readPages, len(slides))
+        if len(readPages) == len(slides):
+            return
+        pages, media, problems = set(), {}, set()
+        for i, slide in enumerate(slides):
+            if i in readPages:
+                continue
+            slideType = get_slide_type(slide)
+            if slideType == "problem":
+                problems.add(i)
+            elif slideType == "media":
+                media[i] = slide
+            else:
+                pages.add(i)
+        modelSlides = []
+        if problems and self.lessonConfig["useAI"]:
+            modelSlides = [cards_slide(i, s) for i, s in enumerate(slides, 1)]
+        return len(slides), pages, media, problems, modelSlides
+
+    def get_unfinished_cards(self, courseList):
+        cookie = self.cookie
+        activities = {}
+        errors = []
+        for course in self.get_lesson_courses(courseList):
+            if self.cookie != cookie: break
+            name = course.get("name")
+            try:
+                classroomId = course["classroom_id"]
+                for row in self.get_online_activities(classroomId):
+                    cardsId = str(row["courseware_id"])
+                    title = row.get("title") or cardsId
+                    try:
+                        deadline = int(row.get("end") or 0)
+                    except (TypeError, ValueError, OverflowError):
+                        errors.append(f"{name}《{title}》截止时间无效，跳过")
+                        continue
+                    if 0 < deadline <= time.time() * 1000:
+                        continue
+                    activities[classroomId, cardsId] = course, title, deadline
+            except Exception as exc:
+                if _online_rate_limited(exc):
+                    self._pause_online_learning(exc.response)
+                    errors.append(f"{name} 列表扫描遇到 HTTP 429，本轮停止，已找到 {len(activities)} 份课件，待处理总数未知")
+                    return None, errors
+                errors.append(f"{name} 线上学习列表检查失败: {exc}")
+
+        pending = {}
+        for index, (key, (course, title, deadline)) in enumerate(activities.items()):
+            if self.cookie != cookie: break
+            try:
+                result = self.get_unread_pages(*key)
+                if result is not None:
+                    pending[key] = (course, title, deadline, *result)
+            except Exception as exc:
+                if _online_rate_limited(exc):
+                    self._pause_online_learning(exc.response)
+                    errors.append(f"{course['name']}《{title}》扫描遇到 HTTP 429，本轮停止，"
+                                  f"已确认待处理 {len(pending)} 份，尚有 {len(activities) - index} 份未检查完")
+                    return None, errors
+                errors.append(f"{course['name']}《{title}》课件检查失败: {exc}")
+        return pending, errors
+
+    async def submit_online_learning(self, classroomId, cardsId, pageCount, pages, userId, active):
+        """普通页提交阅读记录。pages 为空时只同步作答后的课件进度。"""
+        cookie = "; ".join(item.strip() for item in self.cookie.split(";") if item.strip())
+        cookie += f"; classroomId={classroomId}"
+        data = [0.0] * pageCount
+        for page in pages:
+            data[page] = 5.0
+        async with websockets.connect(
+            f"wss://{self.domain}/ws/",
+            origin=f"https://{self.domain}",
+            additional_headers={"Cookie": cookie, "User-Agent": self.ua},
+            ping_timeout=100,
+            ping_interval=5,
+        ) as websocket:
+            authorized = await asyncio.wait_for(recv_json(websocket), timeout=15)
+            if not active(): return
+            if authorized.get("op") != "authorize" or authorized.get("result") != "passed":
+                raise RuntimeError("课件学习 WebSocket 授权失败")
+            await websocket.send(json.dumps({
+                "op": "view_record",
+                "cardsID": int(cardsId),
+                "start_time": int(time.time()),
+                "data": data,
+                "user_id": userId,
+                "platform": "web",
+                "type": "cache",
+            }))
+            result = await asyncio.wait_for(recv_json(websocket), timeout=15)
+            if not active(): return
+            if result.get("errno") != 0:
+                raise RuntimeError(result.get("errmsg", "课件阅读进度提交失败"))
+            page = {"op": "view_record", "cardsID": int(cardsId), "platform": "web", "type": "page"}
+            if pages:
+                page["auto_page"] = True
+            await websocket.send(json.dumps(page))
+            result = await asyncio.wait_for(recv_json(websocket), timeout=15)
+            if result.get("errno"):
+                raise RuntimeError(result.get("errmsg") or "课件阅读进度保存失败")
+            if (result.get("ret") or {}).get("saveerror"):
+                raise RuntimeError("课件阅读进度保存失败")
+
+    def get_media_progress(self, cardsId, slide, media, courseId, userId, classroomId):
+        key = f"{slide['SlideIndex']}:{get_media_id(media['URL'])}"
+        response = requests.get(
+            f"https://{self.domain}/video-log/get_video_watch_progress/",
+            params={"user_id": userId, "cid": courseId, "classroom_id": classroomId,
+                    "cards_id": cardsId, "slide": slide["SlideIndex"],
+                    "video_type": "ykt_cards", "vtype": "rate", "v_url": media["URL"]},
+            headers={"User-Agent": self.ua, "cookie": self.cookie,
+                     "classroom-id": str(classroomId), "xtbz": "ykt"},
+            timeout=timeout, allow_redirects=False,
+        )
+        response.raise_for_status()
+        result = response.json()
+        if result.get("code") != 0:
+            raise ValueError(result.get("errmsg") or "媒体进度查询失败")
+        return (result.get("data") or {}).get(key)
+
+    def build_media_heartbeat(self, cardsId, slide, media, courseId, userId,
+                              classroomId, point, event, duration, pageId, sequence):
+        return {
+            "i": 5, "et": event, "p": "web", "n": urlparse(media["source"]).hostname or "",
+            "lob": "ykt", "cp": round(point, 1), "fp": 0, "tp": round(point, 1),
+            "sp": 1, "ts": str(int(time.time() * 1000)), "u": userId, "uip": "",
+            "c": courseId, "v": cardsId, "skuid": "", "classroomid": classroomId,
+            "cc": "", "d": round(duration, 1), "pg": pageId, "sq": sequence,
+            "t": "ykt_cards", "cards_id": cardsId, "slide": slide["SlideIndex"],
+            "v_url": media["URL"],
+        }
+
+    def online_headers(self, classroomId):
+        headers = {"User-Agent": self.ua, "cookie": self.cookie,
+                   "classroom-id": str(classroomId), "xtbz": "ykt"}
+        csrf = next((part.strip().partition("=")[2] for part in self.cookie.split(";")
+                     if part.strip().startswith("csrftoken=")), "")
+        if csrf:
+            headers["X-CSRFToken"] = csrf
+        return headers
+
+    def send_media_heartbeats(self, classroomId, heartData):
+        response = requests.post(
+            f"https://{self.domain}/video-log/heartbeat/", headers=self.online_headers(classroomId),
+            json={"heart_data": heartData}, timeout=timeout,
+        )
+        response.raise_for_status()
+        result = response.json()
+        if result.get("success") is False:
+            raise ValueError(result.get("errmsg") or "媒体心跳提交失败")
+
+    async def submit_media_learning(self, classroomId, cardsId, slide, media,
+                                    courseId, userId, active):
+        record = await self._online_call(
+            self.get_media_progress, cardsId, slide, media, courseId, userId, classroomId
+        )
+        if not active() or (record and record.get("completed")):
+            return record
+        duration = await self._online_call(get_media_duration, media["source"], (record or {}).get("video_length"))
+        step = max(0.1, min(5, math.floor(duration * 0.05 * 10) / 10))
+        for start in (0.0, 1.0):
+            if not active() or start >= duration:
+                break
+            point = start
+            pageId = f"{cardsId}_{uuid.uuid4().hex}"
+            sequence = 0
+            heartData = [self.build_media_heartbeat(
+                cardsId, slide, media, courseId, userId,
+                classroomId, point, "play", duration, pageId, sequence
+            )]
+            while point < duration:
+                await asyncio.sleep(5.0)
+                if not active(): return
+                for _ in range(10):
+                    sequence += 1
+                    point = min(point + step, duration)
+                    event = "videoend" if point >= duration else "heartbeat"
+                    heartData.append(self.build_media_heartbeat(
+                        cardsId, slide, media, courseId, userId,
+                        classroomId, point, event, duration, pageId, sequence
+                    ))
+                    if point >= duration:
+                        break
+                await self._online_call(self.send_media_heartbeats, classroomId, heartData)
+                if not active(): return
+                heartData.clear()
+            record = await self._online_call(
+                self.get_media_progress, cardsId, slide, media, courseId, userId, classroomId
+            )
+            if record and record.get("completed"):
+                break
+        return record
+
+    def submit_cards_answer(self, classroomId, cardsId, i, answer, version, active):
+        # 每题重新核对，避免前一题提交期间用户已完成后面的题目。
+        readPages = self.get_read_pages(classroomId, cardsId)
+        if not active(): return
+        if readPages is None or i in readPages:
+            return "已读"
+        slides = self.get_cards_slides(classroomId, cardsId)
+        _online_read_pages(readPages, len(slides))
+        current = [cards_slide(n, s) for n, s in enumerate(slides, 1)]
+        if cards_version(current) != version:
+            return "课件内容已变化，下轮重新检查"
+        slide = current[i]
+        if slide["answered"]:
+            return "已有作答"
+        if not active(): return
+        base = f"https://{self.domain}"
+        headers = self.online_headers(classroomId)
+        tp = slide["problem"]["problemType"]
+        data = {"classroom_id": classroomId, "cards_problem_id": slide["id"], "duration": 0}
+        if tp == 5:
+            response = requests.get(
+                base + "/v/cards/subjective_problem_result_student", headers=headers, timeout=timeout,
+                params={"cards_id": cardsId, "problem_id": slide["id"]},
+            )
+            response.raise_for_status()
+            result = response.json()
+            if not result.get("success"):
+                raise ValueError(result.get("msg") or "主观题状态查询失败")
+            state = result.get("data")
+            if not isinstance(state, dict):
+                raise ValueError("主观题状态查询未返回有效数据")
+            if state.get("problem_result_id") or cards_subject_answer(state.get("subj_result")):
+                return "已有主观题作答"
+            # 个人题可能省略 is_group_problem，仍需避开小组和临时组。
+            if state.get("is_temporary") or state.get("is_group_problem", state.get("team_info")):
+                return "小组主观题"
+            path = "/v/cards/new_answer_subj_problem/"
+            content = "<p>" + escape(answer[0]).replace("\n", "<br/>") + "</p>"
+            data.update(cards_id=cardsId, group_id=0, team_id=0, ans_type="web",
+                        text_num=len(answer[0]), pic_num=0, voice_num=0,
+                        answer_content={"title": "", "content": content, "pics": [], "audios": [],
+                                        "attachments": {"filelist": []}})
+        else:
+            path = "/v2/api/web/cards/problem_result"
+            data["result"] = {str(i): v for i, v in enumerate(answer, 1)} if tp == 4 else "".join(answer)
+        if not active(): return
+        response = requests.post(base + path, headers=headers, json=data, timeout=timeout)
+        response.raise_for_status()
+        result = response.json()
+        success = result.get("success") if tp == 5 else result.get("errcode") == 0
+        if not success:
+            raise ValueError(result.get("errmsg") or result.get("msg") or "提交失败")
+        return "已提交"
+
+    async def answer_cards(self, classroomId, cardsId, slides, unread, active, results, submitted):
+        _, problems = lesson_problems(slides)
+        questions = {key: q for key, q in lesson_questions(problems).items()
+                     if q["page"] - 1 in unread and not slides[q["page"] - 1]["answered"]}
+        for i in unread - {q["page"] - 1 for q in questions.values()}:
+            results[i] = "已有作答" if slides[i].get("answered") else "题型暂不支持或题目信息不完整"
+        if not questions or not active(): return
+
+        version = cards_version(slides)
+        folder = Path(file_dir, self.domain, "cards", str(classroomId), str(cardsId), version)
+        folder.mkdir(parents=True, exist_ok=True)
+        # 答案缓存按整份课件分版，提交记录只跟随当前题目。
+        history = self.cardsHistory.setdefault((self.domain, classroomId, cardsId), {})
+
+        async def apply(answers):
+            for key, q in list(questions.items()):
+                if not active(): return
+                i = q["page"] - 1
+                pageKey = cards_version([slides[i]])
+                if history.get(pageKey) == "已提交":
+                    slides[i]["answered"] = True
+                    results[i] = "此前已提交"
+                    del questions[key]
+                    continue
+                if not complete_answer(answers.get(key)): continue
+                del questions[key]
+                answer = answers[key]["best"]
+                status = ""
+                if self.lessonConfig["autoSubmitAnswers"]:
+                    try:
+                        status = await self._online_call(self.submit_cards_answer, classroomId, cardsId,
+                                                         i, answer, version, active)
+                    except (requests.RequestException, ValueError) as exc:
+                        if _online_rate_limited(exc): raise
+                        results[i] = f"提交失败（{exc}）"
+                        continue
+                    if status is None: return
+                if status == "已提交":
+                    submitted.add(i)
+                    history[pageKey] = status
+                    results[i] = f"{status} {answer}"
+                elif status in ("", "小组主观题"):
+                    if history.get(pageKey) != answer:
+                        results[i] = f"{status}参考答案 {answer}"
+                        history[pageKey] = answer
+                    elif status:
+                        results[i] = f"{status}，未自动提交"
+                else:
+                    if status in ("已有作答", "已有主观题作答"):
+                        slides[i]["answered"] = True
+                    results[i] = status
+
+        # 已有完整答案立即处理，缺答页再共用课堂 PPT 的模型任务。
+        await apply(cached_answers(folder, questions, lesson=True))
+        if not questions or not active(): return
+        enabled = [m["type"] for m in llm_models if m.get("enabled")]
+        if not enabled:
+            for q in questions.values():
+                results[q["page"] - 1] = "缺少答案，未启用模型"
+            return
+
+        materials = False
+        if any(s["cover"] or s.get("has_images") for s in slides) or any(tp != "compatible" for tp in enabled):
+            async with _get_fetch_lock(folder, 2):
+                if not active(): return
+                try:
+                    await self._online_call(prepare_lesson_files, folder, slides, problems, None, active)
+                    materials = (folder / "long.jpg").is_file()
+                except (OSError, ValueError) as exc:
+                    if _online_rate_limited(exc): raise
+                    await asyncio.to_thread(self.msgmgr.sendMsg, f"课件 {cardsId} 图片处理失败，继续使用已有资料: {exc}")
+        if not active(): return
+        for key, q in list(questions.items()):
+            page = q["page"]
+            slide = slides[page - 1]
+            text = not slide["has_images"] and q["body"] and all(q["option_values"])
+            if not text and not (materials and (folder / f"raw_{page}.jpg").is_file()):
+                results[page - 1] = "题面或选项缺失，等待下轮检查"
+                del questions[key]
+        if not questions: return
+        answers = await model_answers(folder, questions, self.msgmgr.sendMsg, lesson=True, title=f"课件 {cardsId}")
+        if not active(): return
+        await apply(answers)
+        for q in questions.values():
+            results[q["page"] - 1] = "模型缺答或答案不完整"
+
+    async def check_online_learning(self, courseList):
+        cookie = self.cookie
+        started = time.monotonic()
+        pending, report = await self._online_call(self.get_unfinished_cards, courseList)
+        if self.cookie != cookie:
+            report.append("登录状态变化，本轮停止")
+            pending = None
+        if pending is not None:
+            scanTime = time.monotonic() - started
+            await asyncio.to_thread(self.msgmgr.sendMsg, f"线上学习扫描耗时 {scanTime:.1f} 秒，未截止且未完成 {len(pending)} 份课件")
+        if not pending:
+            await asyncio.to_thread(self.msgmgr.sendMsg, "线上学习结果\n" + ("\n".join(report) or "没有待处理课件"))
+            return
+
+        userId = None
+        for index, ((classroomId, cardsId), details) in enumerate(pending.items(), 1):
+            course, title, deadline, total, pages, media, problems, slides = details
+            name = f"{course['name']}《{title}》"
+            if self.cookie != cookie:
+                report.append(f"登录状态变化，本轮停止，尚有 {len(pending) - index + 1} 份课件未处理")
+                break
+            if 0 < deadline <= time.time() * 1000:
+                report.append(f"{name}：处理前已截止，跳过")
+                continue
+
+            await asyncio.to_thread(self.msgmgr.sendMsg, f"线上学习 {index}/{len(pending)}：{name}")
+            results, notes, confirmed, submitted = {}, [], set(), set()
+            limited = False
+
+            def active():
+                return not limited and self.cookie == cookie and not (0 < deadline <= time.time() * 1000)
+
+            @contextmanager
+            def stage(label):
+                nonlocal limited
+                try:
+                    yield
+                except Exception as exc:
+                    if _online_rate_limited(exc):
+                        limited = True
+                        self._pause_online_learning(exc.response)
+                        notes.append(f"{label}遇到 HTTP 429，停止本轮线上学习，稍后再查")
+                    else:
+                        notes.append(f"{label}失败：{str(exc) or type(exc).__name__}")
+
+            syncProblems = bool(slides) and self.lessonConfig["autoSubmitAnswers"]
+            if userId is None and (pages or media or syncProblems) and active():
+                with stage("用户信息查询"):
+                    info = await self._online_call(self.get_online_data, "userinfo")
+                    userId = int(info[0]["user_id"])
+            if pages and userId is not None and active():
+                with stage("普通页"):
+                    await self.submit_online_learning(classroomId, cardsId, total, pages, userId, active)
+            if media and userId is not None and active():
+                with stage("媒体页"):
+                    await self.check_cards_media(classroomId, cardsId, course, userId, media, active, results, confirmed)
+            if slides and active():
+                with stage("问题页"):
+                    await self.answer_cards(classroomId, cardsId, slides, problems, active, results, submitted)
+
+            if active():
+                answered = submitted.copy()
+                if slides:
+                    answered.update(i for i in problems if slides[i].get("answered"))
+                with stage("进度回查"):
+                    readPages = await self.check_cards_progress(classroomId, cardsId, total)
+                    if syncProblems and readPages is not None and answered - readPages and active():
+                        # 已作答的题目只同步进度，不重交答案。
+                        if userId is not None:
+                            with stage("问题页进度同步"):
+                                await self.submit_online_learning(classroomId, cardsId, total, (), userId, active)
+                        if submitted and active():
+                            await asyncio.sleep(1)
+                        if active():
+                            with stage("进度复查"):
+                                readPages = await self.check_cards_progress(classroomId, cardsId, total)
+                    notes.insert(0, _online_status(details, readPages, confirmed, answered, results))
+
+            if self.cookie != cookie:
+                notes.append("登录状态变化，本轮停止")
+            elif 0 < deadline <= time.time() * 1000:
+                notes.append("处理途中已截止，后续页面跳过")
+            if results:
+                notes.append("，".join(f"第 {i + 1} 页{results[i]}" for i in sorted(results)))
+            report.append(f"{name}：" + "；".join(notes))
+            if limited or self.cookie != cookie:
+                report.append(f"本轮尚有 {len(pending) - index} 份课件未处理")
+                break
+
+        await asyncio.to_thread(self.msgmgr.sendMsg, "线上学习结果\n" + "\n".join(report))
+
+    async def check_cards_progress(self, classroomId, cardsId, total):
+        readPages = await self._online_call(self.get_read_pages, classroomId, cardsId)
+        return _online_read_pages(readPages, total)
+
+    async def check_cards_media(self, classroomId, cardsId, course, userId, media, active, results, confirmed):
+        for i, slide in media.items():
+            mediaItems = get_slide_media(slide)
+            if not mediaItems:
+                results[i] = "无可处理的媒体，跳过"
+                continue
+            reasons = []
+            if len({get_media_id(item["URL"]) for item in mediaItems}) < len(mediaItems):
+                reasons.append("不同媒体共用进度标识，无法逐项确认")
+            for n, item in enumerate(mediaItems, 1):
+                if not active(): return
+                try:
+                    source = get_media_source(item)
+                    if not source:
+                        reasons.append(f"第 {n} 项缺少播放地址")
+                        continue
+                    record = await self.submit_media_learning(
+                        classroomId, cardsId, slide, dict(item, source=source), course["course"]["id"], userId, active
+                    )
+                    if not active(): return
+                    if not record:
+                        reasons.append(f"第 {n} 项未查到媒体记录")
+                    elif not record.get("completed"):
+                        reasons.append(f"第 {n} 项媒体未完成")
+                except Exception as exc:
+                    if _online_rate_limited(exc): raise
+                    error = type(exc).__name__
+                    if isinstance(exc, requests.HTTPError) and exc.response is not None:
+                        error = f"HTTP {exc.response.status_code}"
+                    elif type(exc) is ValueError and not re.search(r"://|[?&=]", str(exc)):
+                        error = str(exc) or error
+                    reasons.append(f"第 {n} 项处理失败（{error}）")
+                finally:
+                    if reasons:
+                        results[i] = "、".join(reasons)
+            if not reasons:
+                confirmed.add(i)
+
+    async def poll_online_learning(self):
+        nextCheck = time.monotonic()
+        while True:
+            try:
+                if time.monotonic() >= self.onlineLearningRetryUntil:
+                    await self.check_online_learning(self.courseList)
+            except Exception as exc:
+                await asyncio.to_thread(self.msgmgr.sendMsg, f"线上学习检查失败: {exc}")
+            nextCheck = await _sleep_until_next(nextCheck, 10 * 60)
 
     def get_exam_info(self, examId, classroomId):
         url = f"https://{self.domain}/v/exam/cover?exam_id={examId}&classroom_id={classroomId}"
@@ -712,7 +1318,7 @@ class yuketang:
         exam = self.examIdDict[examId]
         missing = exam.get("missing")
         if missing:
-            cached = await exam_answers(exam["scope"], missing, self.msgmgr.sendMsg, wait=False)
+            cached = await model_answers(exam["scope"], missing, self.msgmgr.sendMsg, wait=False)
             if self.examIdDict.get(examId) is not exam: return
             if cached:
                 await self.update_exam_answers(examId, cached, cached.keys())
@@ -720,7 +1326,7 @@ class yuketang:
                     if complete_answer(result):
                         missing.pop(key, None)
 
-        if not self.examConfig["an"] or self.examIdDict.get(examId) is not exam: return
+        if not self.examConfig["autoSubmitAnswers"] or self.examIdDict.get(examId) is not exam: return
         if not self.examConfig["isSlave"]:
             masters, blocked = (), False
         updates = {} if blocked else exam["model_updates"]
@@ -874,15 +1480,15 @@ class yuketang:
             pdf = personal / (sanitize_filename(exam["title"].strip()) + ".pdf")
             with TemporaryDirectory(dir=personal) as tmp:
                 await asyncio.to_thread(render_questions, Path(tmp), local, pdf, notify=self.msgmgr.sendMsg)
-            if self.examConfig["paper"]:
+            if self.examConfig["sendPaper"]:
                 try:
                     await asyncio.to_thread(self.msgmgr.sendFile, str(pdf))
                 except Exception as exc:
                     await asyncio.to_thread(self.msgmgr.sendMsg, f"试卷 {examId} 推送失败: {exc}")
 
             if self.examIdDict.get(examId) is not exam: return
-            if self.examConfig["llm"] and required:
-                answers = await exam_answers(folder, required, self.msgmgr.sendMsg)
+            if self.examConfig["useAI"] and required:
+                answers = await model_answers(folder, required, self.msgmgr.sendMsg)
                 if self.examIdDict.get(examId) is not exam: return
                 exam["missing"] = {k: q for k, q in required.items() if not complete_answer(answers.get(k))}
                 await self.update_exam_answers(examId, answers)
@@ -908,7 +1514,7 @@ class yuketang:
             if not answer:
                 lines.append("无答案")
                 continue
-            if self.examConfig["an"]:
+            if self.examConfig["autoSubmitAnswers"]:
                 if item["problemType"] == 4:
                     exam["model_updates"][pid] = {**exam["model_updates"].get(pid, {}), **answer}
                 else:
@@ -942,7 +1548,7 @@ class yuketang:
 
     async def answer_exam(self, examId, updates=None, masters=()):
         exam = self.examIdDict.get(examId)
-        if not self.examConfig["an"] or not exam or not exam.get("problems"): return
+        if not self.examConfig["autoSubmitAnswers"] or not exam or not exam.get("problems"): return
         problems = exam["problems"]
         async with _get_fetch_lock(self.idx, 6):  # 同一用户串行, 跨用户并行
             if updates is None:
@@ -1004,16 +1610,14 @@ class yuketang:
                             del pending[pid][number]
 
     async def fetch_presentation(self, lessonId, ppt_id):
-        async with _get_fetch_lock(lessonId, 1):  # 同一 lessonId 串行, 跨 lessonId 并行
-            await asyncio.sleep(5)
-            if self.lessonIdDict.get(lessonId, {}).get('presentation', 0) != ppt_id: return
-            if self.lessonIdDict[lessonId].get('presentation_status', False): return
-            lesson = self.lessonIdDict[lessonId].copy()
-            folder = os.path.join(file_dir, self.domain, "lesson", ppt_id)
-            if os.path.exists(os.path.join(folder, "ppt.json")):
-                with open(os.path.join(folder, "ppt.json"), "r", encoding="utf-8") as f:
-                    info = json.load(f)
-            else:
+        lesson = self.lessonIdDict[lessonId]
+        stop = lesson['stop'] = Event()
+        base = Path(file_dir, self.domain, "lesson", str(ppt_id))
+        async with _get_fetch_lock(base, 1):
+            if stop.is_set() or lesson.get('presentation_status'): return
+            info = read_json(base / "ppt.json")
+            previous = (info.get('data') or {}).get('slides')
+            if previous is None or lesson.get('refresh'):
                 url = f"https://{self.domain}/api/v3/lesson/presentation/fetch?presentation_id={ppt_id}"
                 headers = {
                     "referer": f"https://{self.domain}/lesson/fullscreen/v3/{lessonId}?source=5",
@@ -1022,148 +1626,182 @@ class yuketang:
                     "Authorization": lesson['Authorization']
                 }
                 res = await asyncio.to_thread(requests.get, url, headers=headers, timeout=timeout)
+                if stop.is_set(): return
                 self.set_authorization(res, lessonId)
-                info = res.json()
+                fresh = res.json()
+                slides = fresh['data']['slides']
+                # 同编号更新时隔离旧图片和仍在生成的答案。
+                if info.get('_revised') or (info and previous != slides):
+                    fresh['_revised'] = True
+                info = fresh
+                write_json(base / "ppt.json", info)
+                lesson.pop('refresh', None)
 
             slides = info['data']['slides']
-            problems = {}
-            lesson['problems'] = {}
-            lesson['covers'] = [slide['index'] for slide in slides if slide.get('cover') is not None]
-            for slide in slides:
-                if slide.get("problem") is not None:
-                    lesson['problems'][slide['id']] = slide['problem']
-                    lesson['problems'][slide['id']]['index'] = slide['index']
-                    problems[slide['index']] = {"problemType": int(slide['problem']['problemType']), "option_keys": [opt['key'] for opt in slide['problem'].get('options', [])], "option_values": [opt['value'] for opt in slide['problem'].get('options', [])], "num_blanks": len(slide['problem'].get('blanks', [])), "pollingCount": int(slide['problem'].get('pollingCount', 1)), "score": float(slide['problem'].get('score', 0))}
-                    if slide['problem']['body'] == '':
-                        shapes = slide.get('shapes', [])
-                        if shapes:
-                            min_left_item = min(shapes, key=lambda item: item.get('Left', 9999999))
-                            left_val = min_left_item.get('Left', 9999999)
-                            if left_val != 9999999 and min_left_item.get('Text') is not None:
-                                lesson['problems'][slide['id']]['body'] = min_left_item['Text'] or '未知问题'
-                            else:
-                                lesson['problems'][slide['id']]['body'] = '未知问题'
-                        else:
-                            lesson['problems'][slide['id']]['body'] = '未知问题'
-                    problems[slide['index']]['body'] = lesson['problems'][slide['id']]['body'] if lesson['problems'][slide['id']]['body'] != '未知问题' else ''
-            await asyncio.to_thread(self.msgmgr.sendMsg, f"{lesson['header']}\n{format_json_to_text(lesson['problems'], lesson.get('unlockedproblem', []))}")
-            if self.lessonIdDict.get(lessonId, {}).get('presentation', 0) != ppt_id: return
-            self.lessonIdDict[lessonId]['problems'] = lesson['problems']
-            self.lessonIdDict[lessonId]['covers'] = lesson['covers']
+            folder = base / exam_digest(slides)[:16] if info.get('_revised') else base
+            folder.mkdir(exist_ok=True)
+            items, problems = lesson_problems(slides)
+            lesson['problems'] = items
+            lesson['covers'] = [s['index'] for s in slides if s.get('cover')]
+            lesson['presentation_status'] = True
+        await self.lesson_answers(lessonId, lesson.copy(), folder, problems, slides)
 
-        async with _get_fetch_lock(lessonId, 2):  # 同一 lessonId 串行, 跨 lessonId 并行
-            if self.lessonIdDict.get(lessonId, {}).get('presentation', 0) != ppt_id: return
-            if self.lessonIdDict[lessonId].get('presentation_status', False): return
-            output_pdf_path = os.path.join(folder, sanitize_filename(lesson['classroomName'].strip() + "-" + lesson['title'].strip()) + ".pdf")
-            if not os.path.exists(folder) or not os.path.exists(output_pdf_path):
-                await asyncio.to_thread(clear_folder, folder)
-                with open(os.path.join(folder, "ppt.json"), "w", encoding="utf-8") as f:
-                    json.dump(info, f, ensure_ascii=False, indent=4)
-                await asyncio.to_thread(download_images_to_folder, slides, folder)
-                await asyncio.to_thread(images_to_pdf, folder, output_pdf_path)
+    async def lesson_answers(self, lessonId, lesson, folder, problems, slides=None):
+        items = {p['index']: p for p in lesson['problems'].values()}
+        questions = lesson_questions(problems)
+        import_lesson_reply(folder, questions)
+        cached = cached_answers(folder, questions, lesson=True)
 
-            if self.lessonConfig['ppt']:
-                if os.path.exists(output_pdf_path):
-                    try:
-                        await asyncio.to_thread(self.msgmgr.sendFile, output_pdf_path)
-                    except:
-                        await asyncio.to_thread(self.msgmgr.sendMsg, f"{lesson['header']}\n消息: PPT推送失败")
-                else:
-                    await asyncio.to_thread(self.msgmgr.sendMsg, f"{lesson['header']}\n消息: 没有PPT")
+        def active():
+            current = self.lessonIdDict.get(lessonId, {})
+            return current.get('presentation') == lesson['presentation'] and current.get('problems') is lesson['problems']
 
-            problems_keys = [int(k) for k in problems.keys()]
-            if not os.path.exists(os.path.join(folder, "problems.txt")):
-                if problems:
-                    await asyncio.to_thread(concat_vertical_cv, folder, 0, 100, [], True)
-                    await asyncio.to_thread(concat_vertical_cv, folder, 1, 100, [], True)
-                    await asyncio.to_thread(concat_vertical_cv, folder, 2, 100, [], True)
-                    await asyncio.to_thread(concat_vertical_cv, folder, 3, 100, problems_keys, True)
-                    await asyncio.to_thread(concat_vertical_cv, folder, 4, 100, [], True)
-                with open(os.path.join(folder, "problems.txt"), "w", encoding="utf-8") as f:
-                    f.write(str(problems))
+        def update(answers, first):
+            lines = ["LLM答案列表:" if first else "LLM补充答案:"]
+            for key, q in list(questions.items()):
+                page = q['page']
+                result = answers.get(key)
+                if complete_answer(result):
+                    del questions[key]
+                if not first and (not result or result['best'] == items[page].get('llm_answer')): continue
+                title = EXAM_TYPE_NAMES.get(q['problemType'], '其它题型')
+                lines.extend(["-" * 20, f"PPT: 第{page}页 {title} {fmt_num(q['score'])}分"])
+                if not result:
+                    lines.append("无答案")
+                    continue
+                items[page]['llm_answer'] = result['best']
+                lines.append(f"最佳答案: {result['best']}")
+                lines.extend(f"{label}: {values}" for label, values in result['votes'])
+            if len(lines) > 1:
+                return f"{lesson['header']}\n消息: " + "\n".join(lines)
 
-            reply = None
-            if problems:
-                if os.path.exists(os.path.join(folder, "reply.txt")):
-                    with open(os.path.join(folder, "reply.txt"), "r", encoding="utf-8") as f:
-                        reply = ast.literal_eval(f.read().strip())
-                elif self.lessonConfig['llm']:
-                    reply = await asyncio.to_thread(LLMManager().generateAnswer, folder)
-                    if reply.get('best_answer', {}):
-                        with open(os.path.join(folder, "reply.txt"), "w", encoding="utf-8") as f:
-                            f.write(str(reply))
-                    else:
-                        reply = None
-                if reply is not None:
-                    reply_text = "LLM答案列表:"
-                    for key in problems_keys:
-                        reply_text += "\n" + "-"*20
-                        problemType = {1: "单选题", 2: "多选题", 3: "投票题", 4: "填空题", 5: "主观题", 6: "判断题"}.get(problems[key]['problemType'], "其它题型")
-                        reply_text += f"\nPPT: 第{key}页 {problemType} {fmt_num(problems[key].get('score', 0))}分"
-                        if reply['best_answer'].get(key):
-                            if self.lessonIdDict.get(lessonId, {}).get('presentation', 0) == ppt_id:
-                                problemId = next((pid for pid, prob in lesson['problems'].items() if prob.get('index') == key), None)
-                                self.lessonIdDict[lessonId]['problems'][problemId]['llm_answer'] = reply['best_answer'][key]
-                            reply_text += f"\n最佳答案: {reply['best_answer'][key]}\n所有答案:"
-                            for r in reply["result"]:
-                                if r["answer_dict"].get(key):
-                                    reply_text += f"\n[{r['score']}, {r['usedTime']}] {r['name']}: {r['answer_dict'][key]}"
-                        else:
-                            reply_text += f"\n无答案"
-                    await asyncio.to_thread(self.msgmgr.sendMsg, f"{lesson['header']}\n消息: {reply_text}")
+        text = update(cached, True) if cached else None
+        if slides is not None:
+            self.schedule_unlocks(lessonId)
+            (folder / "problems.txt").write_text(str(problems), encoding="utf-8")
+            listing = format_json_to_text(lesson['problems'], lesson.get('unlockedproblem', []))
+            await asyncio.to_thread(self.msgmgr.sendMsg, f"{lesson['header']}\n{listing}")
+        if text:
+            await asyncio.to_thread(self.msgmgr.sendMsg, text)
 
-            if self.lessonIdDict.get(lessonId, {}).get('presentation', 0) == ppt_id: self.lessonIdDict[lessonId]['presentation_status'] = True
+        async def generate():
+            first = not cached
+            while questions and active() and self.lessonConfig['useAI']:
+                answers = await model_answers(folder, questions, self.msgmgr.sendMsg, lesson=True,
+                                              title=f"课件 {lesson['presentation']}")
+                if not active() or not any(m.get('enabled') for m in llm_models): return
+                text = update(answers, first)
+                if text:
+                    await asyncio.to_thread(self.msgmgr.sendMsg, text)
+                if not questions: return
+                first = False
+                await asyncio.sleep(30)
 
-    def answer_lesson(self, lessonId):
+        if slides is None:
+            return await generate()
+        stop = lesson['stop']
+        try:
+            async with _get_fetch_lock(folder, 2):
+                if stop.is_set(): return
+                pdf = await asyncio.to_thread(prepare_lesson_files, folder, slides, problems, stop)
+        except (OSError, ValueError) as exc:
+            await asyncio.to_thread(self.msgmgr.sendMsg, f"{lesson['header']}\n课件图片处理失败，继续使用已有文件: {exc}")
+            pdf = lesson_pdf(folder)
+        if stop.is_set(): return
+        if self.lessonConfig['sendSlides']:
+            await asyncio.gather(generate(), asyncio.to_thread(self.send_presentation, lesson, pdf))
+        else:
+            await generate()
+
+    def send_presentation(self, lesson, pdf):
+        if not pdf.exists():
+            self.msgmgr.sendMsg(f"{lesson['header']}\n消息: 没有PPT")
+            return
+        name = sanitize_filename(lesson['classroomName'].strip() + "-" + lesson['title'].strip())
+        try:
+            with TemporaryDirectory(dir=pdf.parent) as tmp:
+                path = Path(tmp) / (name + ".pdf")
+                shutil.copyfile(pdf, path)
+                if not lesson['stop'].is_set():
+                    self.msgmgr.sendFile(str(path))
+        except Exception as exc:
+            self.msgmgr.sendMsg(f"{lesson['header']}\nPPT推送失败: {exc}")
+
+    def schedule_unlocks(self, lessonId):
+        lesson = self.lessonIdDict[lessonId]
+        task = lesson.get('unlock_task')
+        if 'problems' in lesson and lesson.get('pending') and (not task or task.done()):
+            lesson['unlock_task'] = asyncio.create_task(self.unlock_problems(lessonId, lesson))
+
+    async def unlock_problems(self, lessonId, lesson):
+        while lesson.get('pending'):
+            pid = lesson['pending'].pop(0)
+            problem = lesson['problems'].get(pid)
+            if not problem:
+                await asyncio.to_thread(self.msgmgr.sendMsg, f"{lesson['header']}\n未找到解锁题目 {pid}")
+                continue
+            tp = problem['problemType']
+            title = EXAM_TYPE_NAMES.get(tp, "其它题型")
+            lines = [f"{lesson['header']}\n解锁问题:", f"PPT: 第{problem['index']}页 {title} {fmt_num(problem.get('score', 0))}分",
+                     f"问题: {problem['body']}"]
+            lines.extend(f"- {o['key']}: {o.get('value', '')}" for o in problem.get('options') or [])
+            lines.append("答案: " + (", ".join(problem.get('llm_answer') or []) or "暂无"))
+            await asyncio.to_thread(self.msgmgr.sendMsg, "\n".join(lines))
+            if self.lessonConfig['autoSubmitAnswers']:
+                await asyncio.sleep(randint(5, 10))
+                await asyncio.to_thread(self.answer_lesson, lessonId, pid, problem)
+
+    def answer_lesson(self, lessonId, pid, problem):
+        lesson = self.lessonIdDict.get(lessonId)
+        if not lesson: return
+
+        def active():
+            return self.lessonIdDict.get(lessonId) is lesson and lesson.get('problems', {}).get(pid) is problem
+
+        if not active(): return
+        tp = problem['problemType']
+        title = EXAM_TYPE_NAMES.get(tp, "其它题型")
+        header = f"{lesson['header']}\nPPT: 第{problem['index']}页 {title} {fmt_num(problem.get('score', 0))}分"
+        answer = problem.get('llm_answer')
+        if not answer:
+            if tp in (1, 2, 3, 6):
+                options = problem.get('options') or []
+                answer = [options[0]['key']] if options else []
+            elif tp == 4:
+                answer = [''] * len(problem.get('blanks') or [])
+            else:
+                answer = ['']
+        if not answer:
+            self.msgmgr.sendMsg(f"{header}\n题目缺少选项或填空信息，已跳过")
+            return
+
         url = f"https://{self.domain}/api/v3/lesson/problem/answer"
         headers = {
             "referer": f"https://{self.domain}/lesson/fullscreen/v3/{lessonId}?source=5",
             "User-Agent": self.ua,
             "cookie": self.cookie,
             "Content-Type": "application/json",
-            "Authorization": self.lessonIdDict[lessonId]['Authorization']
+            "Authorization": lesson['Authorization']
         }
-        llm_answer = self.lessonIdDict[lessonId]['problems'][self.lessonIdDict[lessonId]['problemId']].get('llm_answer')
-        tp = self.lessonIdDict[lessonId]['problems'][self.lessonIdDict[lessonId]['problemId']]['problemType']
-        problemType = {1: "单选题", 2: "多选题", 3: "投票题", 4: "填空题", 5: "主观题", 6: "判断题"}.get(tp, "其它题型")
-        if llm_answer:
-            answer = llm_answer
-        else:
-            if tp == 1: # 单选题
-                answer = [self.lessonIdDict[lessonId]['problems'][self.lessonIdDict[lessonId]['problemId']]['options'][0]['key']]
-            elif tp == 2: # 多选题
-                answer = [self.lessonIdDict[lessonId]['problems'][self.lessonIdDict[lessonId]['problemId']]['options'][0]['key']]
-            elif tp == 3: # 投票题
-                answer = [self.lessonIdDict[lessonId]['problems'][self.lessonIdDict[lessonId]['problemId']]['options'][0]['key']]
-            elif tp == 4: # 填空题
-                answer = [''] * len(self.lessonIdDict[lessonId]['problems'][self.lessonIdDict[lessonId]['problemId']]['blanks'])
-            elif tp == 5: # 主观题
-                answer = ['']
-            elif tp == 6: # 判断题
-                answer = [self.lessonIdDict[lessonId]['problems'][self.lessonIdDict[lessonId]['problemId']]['options'][0]['key']]
-            else: # 其它题型
-                answer = ['']
         data = {
             "dt": int(time.time() * 1000) - randint(1, 1000),
-            "problemId": self.lessonIdDict[lessonId]['problemId'],
-            "problemType": tp,
+            "problemId": pid, "problemType": tp,
             "result": answer if tp != 5 else {"content": answer[0], "pics": [{"pic": "", "thumb": ""}]}
         }
-        res = None
         try:
-            retries = 3
-            while retries > 0:
+            for attempt in range(3):
+                if not active(): return
                 res = requests.post(url=url, headers=headers, json=data, timeout=timeout)
-                if res.json().get('msg') != 'OK':
-                    retries -= 1
+                if not active(): return
+                self.set_authorization(res, lessonId)
+                if res.json().get('msg') == 'OK':
+                    self.msgmgr.sendMsg(f"{header}\n问题: {problem['body']}\n提交答案: {answer}")
+                    return
+                if attempt < 2:
                     time.sleep(1)
-                else:
-                    break
-        except:
-            pass
-        if res is not None:
-            self.set_authorization(res, lessonId)
-        self.msgmgr.sendMsg(f"{self.lessonIdDict[lessonId]['header']}\nPPT: 第{self.lessonIdDict[lessonId]['problems'][self.lessonIdDict[lessonId]['problemId']]['index']}页 {problemType} {fmt_num(self.lessonIdDict[lessonId]['problems'][self.lessonIdDict[lessonId]['problemId']].get('score', 0))}分\n问题: {self.lessonIdDict[lessonId]['problems'][self.lessonIdDict[lessonId]['problemId']]['body']}\n提交答案: {answer}")
+            self.msgmgr.sendMsg(f"{header}\n提交答案失败")
+        except (requests.RequestException, ValueError) as exc:
+            self.msgmgr.sendMsg(f"{header}\n提交答案失败: {exc}")
 
     async def ws_controller(self, func, *args, retries=3, delay=10):
         attempt = 0
@@ -1196,19 +1834,36 @@ class yuketang:
             self.login_yuketang(server_response['UserID'], server_response['Auth'])
 
     async def ws_lesson(self, lessonId):
-        flag_ppt = 1
+        lesson = self.lessonIdDict[lessonId]
+        try:
+            await self.listen_lesson(lessonId, lesson)
+        finally:
+            if self.lessonIdDict.get(lessonId) is lesson:
+                del self.lessonIdDict[lessonId]
+            self.stop_lesson_answers(lesson)
+
+    @staticmethod
+    def stop_lesson_answers(lesson):
+        stop = lesson.pop('stop', None)
+        if stop:
+            stop.set()
+        for key in ('fetch_task', 'unlock_task'):
+            task = lesson.pop(key, None)
+            if task:
+                task.cancel()
+        for key in ('presentation', 'presentation_status', 'refresh', 'si', 'unlockedproblem', 'covers', 'problems', 'pending'):
+            lesson.pop(key, None)
+
+    async def listen_lesson(self, lessonId, lesson):
         flag_si = 1
-        fetch_task = None
-        def del_dict():
-            nonlocal flag_ppt, flag_si, fetch_task
-            flag_ppt = 1
-            flag_si = 1
-            fetch_task = None
-            keys_to_remove = ['presentation', 'presentation_status', 'si', 'unlockedproblem', 'covers', 'problems', 'problemId']
-            for key in keys_to_remove:
-                if self.lessonIdDict[lessonId].get(key) is not None:
-                    del self.lessonIdDict[lessonId][key]
-        del_dict()
+
+        async def fetch(ppt_id):
+            try:
+                await self.fetch_presentation(lessonId, ppt_id)
+            except Exception as exc:
+                await asyncio.to_thread(self.msgmgr.sendMsg, f"{lesson['header']}\n课件处理失败: {exc}")
+
+        self.stop_lesson_answers(lesson)
         uri = f"wss://{self.domain}/wsapp/"
         location_checkin_task = None
         location_checkin_done = False
@@ -1223,7 +1878,7 @@ class yuketang:
 
         def schedule_location_checkin(*, notification=False):
             nonlocal location_checkin_task, pending_location_checks
-            if not self.lessonConfig['locationCheckin']:
+            if not self.lessonConfig['autoLocationCheckin']:
                 return
             running = location_checkin_task is not None and not location_checkin_task.done()
             if not notification and (location_checkin_done or running):
@@ -1241,113 +1896,73 @@ class yuketang:
             # 发送 "hello" 消息以建立连接
             hello_message = {
                 "op": "hello",
-                "userid": self.lessonIdDict[lessonId]['userid'],
+                "userid": lesson['userid'],
                 "role": "student",
-                "auth": self.lessonIdDict[lessonId]['Auth'],
+                "auth": lesson['Auth'],
                 "lessonid": lessonId
             }
             await websocket.send(json.dumps(hello_message))
-            self.lessonIdDict[lessonId]['websocket'] = websocket
-            while True and time.time() - self.lessonIdDict[lessonId]['startTime'] < 36000:
+            lesson['websocket'] = websocket
+            while time.time() - lesson['startTime'] < 36000:
                 try:
                     server_response = await recv_json(websocket)
-                except:
+                except Exception:
+                    self.stop_lesson_answers(lesson)
                     await close_location_checkin()
-                    await asyncio.to_thread(self.msgmgr.sendMsg, f"{self.lessonIdDict[lessonId]['header']}\n消息: 连接断开")
+                    await asyncio.to_thread(self.msgmgr.sendMsg, f"{lesson['header']}\n消息: 连接断开")
                     break
                 op = server_response['op']
-                if op in ["hello", "fetchtimeline"]:
-                    schedule_location_checkin()
-                    reversed_timeline = list(reversed(server_response['timeline']))
-                    for item in reversed_timeline:
-                        if 'pres' in item:
-                            if flag_ppt == 0 and self.lessonIdDict[lessonId]['presentation'] != item['pres']:
-                                del_dict()
-                                await asyncio.to_thread(self.msgmgr.sendMsg, f"{self.lessonIdDict[lessonId]['header']}\n消息: 课件更新")
-                            self.lessonIdDict[lessonId]['presentation'] = item['pres']
-                            self.lessonIdDict[lessonId]['header'] = re.sub(r'PPT编号: .*?\n', f"PPT编号: {self.lessonIdDict[lessonId]['presentation']}\n", self.lessonIdDict[lessonId]['header'])
-                            self.lessonIdDict[lessonId]['si'] = item['si']
-                            break
-                    if server_response.get('presentation'):
-                        if flag_ppt == 0 and self.lessonIdDict[lessonId]['presentation'] != server_response['presentation']:
-                            del_dict()
-                            await asyncio.to_thread(self.msgmgr.sendMsg, f"{self.lessonIdDict[lessonId]['header']}\n消息: 课件更新")
-                        self.lessonIdDict[lessonId]['presentation'] = server_response['presentation']
-                        self.lessonIdDict[lessonId]['header'] = re.sub(r'PPT编号: .*?\n', f"PPT编号: {self.lessonIdDict[lessonId]['presentation']}\n", self.lessonIdDict[lessonId]['header'])
-                    if server_response.get('slideindex'):
-                        self.lessonIdDict[lessonId]['si'] = server_response['slideindex']
+                if op in ("hello", "fetchtimeline", "showpresentation", "presentationupdated", "presentationcreated",
+                          "showfinished", "slidenav", "unlockproblem", "extendtime"):
+                    item = {}
+                    if op in ("hello", "fetchtimeline"):
+                        schedule_location_checkin()
+                        item = next((s for s in reversed(server_response["timeline"]) if s.get("pres")), {})
+                    elif op == "slidenav":
+                        item = server_response["slide"]
+                    elif op in ("unlockproblem", "extendtime"):
+                        item = server_response["problem"]
+
+                    ppt_id = server_response.get('presentation') or item.get('pres') or lesson.get('presentation')
+                    refresh = op == "presentationupdated"
+                    if ppt_id and (ppt_id != lesson.get('presentation') or refresh):
+                        changed = 'presentation' in lesson
+                        if changed:
+                            self.stop_lesson_answers(lesson)
+                            flag_si = 1
+                        lesson['presentation'] = ppt_id
+                        lesson['refresh'] = refresh
+                        lesson['header'] = re.sub(r'PPT编号: .*?\n', f"PPT编号: {ppt_id}\n", lesson['header'])
+                        if changed:
+                            await asyncio.to_thread(self.msgmgr.sendMsg, f"{lesson['header']}\n消息: 课件更新")
+                    si = server_response.get("slideindex", item.get("si"))
+                    if si is not None:
+                        lesson['si'] = si
                     if server_response.get('unlockedproblem'):
-                        self.lessonIdDict[lessonId]['unlockedproblem'] = server_response['unlockedproblem']
-                elif op in ["showpresentation", "presentationupdated", "presentationcreated", "showfinished"]:
-                    if server_response.get('presentation'):
-                        if flag_ppt == 0 and self.lessonIdDict[lessonId]['presentation'] != server_response['presentation']:
-                            del_dict()
-                            await asyncio.to_thread(self.msgmgr.sendMsg, f"{self.lessonIdDict[lessonId]['header']}\n消息: 课件更新")
-                        self.lessonIdDict[lessonId]['presentation'] = server_response['presentation']
-                        self.lessonIdDict[lessonId]['header'] = re.sub(r'PPT编号: .*?\n', f"PPT编号: {self.lessonIdDict[lessonId]['presentation']}\n", self.lessonIdDict[lessonId]['header'])
-                    if server_response.get('slideindex'):
-                        self.lessonIdDict[lessonId]['si'] = server_response['slideindex']
-                    if server_response.get('unlockedproblem'):
-                        self.lessonIdDict[lessonId]['unlockedproblem'] = server_response['unlockedproblem']
-                elif op in ["slidenav"]:
-                    if server_response['slide'].get('pres'):
-                        if flag_ppt == 0 and self.lessonIdDict[lessonId]['presentation'] != server_response['slide']['pres']:
-                            del_dict()
-                            await asyncio.to_thread(self.msgmgr.sendMsg, f"{self.lessonIdDict[lessonId]['header']}\n消息: 课件更新")
-                        self.lessonIdDict[lessonId]['presentation'] = server_response['slide']['pres']
-                        self.lessonIdDict[lessonId]['header'] = re.sub(r'PPT编号: .*?\n', f"PPT编号: {self.lessonIdDict[lessonId]['presentation']}\n", self.lessonIdDict[lessonId]['header'])
-                    if server_response['slide'].get('si'):
-                        self.lessonIdDict[lessonId]['si'] = server_response['slide']['si']
-                    if server_response.get('unlockedproblem'):
-                        self.lessonIdDict[lessonId]['unlockedproblem'] = server_response['unlockedproblem']
-                elif op in ["unlockproblem", "extendtime"]:
-                    if server_response['problem'].get('pres'):
-                        if flag_ppt == 0 and self.lessonIdDict[lessonId]['presentation'] != server_response['problem']['pres']:
-                            del_dict()
-                            await asyncio.to_thread(self.msgmgr.sendMsg, f"{self.lessonIdDict[lessonId]['header']}\n消息: 课件更新")
-                        self.lessonIdDict[lessonId]['presentation'] = server_response['problem']['pres']
-                        self.lessonIdDict[lessonId]['header'] = re.sub(r'PPT编号: .*?\n', f"PPT编号: {self.lessonIdDict[lessonId]['presentation']}\n", self.lessonIdDict[lessonId]['header'])
-                    if server_response['problem'].get('si'):
-                        self.lessonIdDict[lessonId]['si'] = server_response['problem']['si']
-                    if server_response.get('unlockedproblem'):
-                        self.lessonIdDict[lessonId]['unlockedproblem'] = server_response['unlockedproblem']
-                    self.lessonIdDict[lessonId]['problemId'] = server_response['problem']['prob']
-                    problemType = {1: "单选题", 2: "多选题", 3: "投票题", 4: "填空题", 5: "主观题", 6: "判断题"}.get(self.lessonIdDict[lessonId]['problems'][self.lessonIdDict[lessonId]['problemId']]['problemType'], "其它题型")
-                    text_result = f"PPT: 第{self.lessonIdDict[lessonId]['problems'][self.lessonIdDict[lessonId]['problemId']]['index']}页 {problemType} {fmt_num(self.lessonIdDict[lessonId]['problems'][self.lessonIdDict[lessonId]['problemId']].get('score', 0))}分\n问题: {self.lessonIdDict[lessonId]['problems'][self.lessonIdDict[lessonId]['problemId']]['body']}"
-                    answer = self.lessonIdDict[lessonId]['problems'][self.lessonIdDict[lessonId]['problemId']].get('llm_answer', [])
-                    if 'options' in self.lessonIdDict[lessonId]['problems'][self.lessonIdDict[lessonId]['problemId']]:
-                        for option in self.lessonIdDict[lessonId]['problems'][self.lessonIdDict[lessonId]['problemId']]['options']:
-                            text_result += f"\n- {option['key']}: {option['value']}"
-                    if answer not in [[], None, 'null']:
-                        answer_text = ', '.join(answer)
-                        text_result += f"\n答案: {answer_text}"
-                    else:
-                        text_result += "\n答案: 暂无"
-                    await asyncio.to_thread(self.msgmgr.sendMsg, f"{self.lessonIdDict[lessonId]['header']}\n解锁问题:\n{text_result}")
-                    if self.lessonConfig['an']:
-                        await asyncio.sleep(randint(5, 10))
-                        await asyncio.to_thread(self.answer_lesson, lessonId)
+                        lesson['unlockedproblem'] = server_response['unlockedproblem']
+                    if op in ("unlockproblem", "extendtime"):
+                        lesson.setdefault('pending', []).append(item['prob'])
+                        self.schedule_unlocks(lessonId)
                 elif op in ["notification"]:
                     for item in server_response.get('notifications', []):
                         if item.get('code') == 'location_checkin_need_sign':
                             schedule_location_checkin(notification=True)
                 elif op in ["lessonfinished"]:
+                    self.stop_lesson_answers(lesson)
                     await close_location_checkin()
-                    await asyncio.to_thread(self.msgmgr.sendMsg, f"{self.lessonIdDict[lessonId]['header']}\n消息: 下课了")
+                    await asyncio.to_thread(self.msgmgr.sendMsg, f"{lesson['header']}\n消息: 下课了")
                     break
-                if self.lessonIdDict[lessonId].get('presentation') is not None:
-                    flag_ppt = 0
-                    if not self.lessonIdDict[lessonId].get('presentation_status', False) and (fetch_task is None or fetch_task.done()):
-                        fetch_task = asyncio.create_task(self.fetch_presentation(lessonId, self.lessonIdDict[lessonId]['presentation']))
-                if flag_si == 1 and self.lessonIdDict[lessonId].get('si') is not None and self.lessonIdDict[lessonId].get('covers') is not None and self.lessonIdDict[lessonId]['si'] in self.lessonIdDict[lessonId]['covers']:
-                    await asyncio.to_thread(self.msgmgr.sendMsg, f"{self.lessonIdDict[lessonId]['header']}\n消息: 正在播放PPT第{self.lessonIdDict[lessonId]['si']}页")
-                    if self.lessonConfig['si']:
-                        del self.lessonIdDict[lessonId]['si']
+                task = lesson.get('fetch_task')
+                if lesson.get('presentation') and not lesson.get('presentation_status') and (not task or task.done()):
+                    lesson['fetch_task'] = asyncio.create_task(fetch(lesson['presentation']))
+                if flag_si and lesson.get('si') in lesson.get('covers', []):
+                    await asyncio.to_thread(self.msgmgr.sendMsg, f"{lesson['header']}\n消息: 正在播放PPT第{lesson['si']}页")
+                    if self.lessonConfig['notifySlideChanges']:
+                        del lesson['si']
                     else:
                         flag_si = 0
             await close_location_checkin()
-            await asyncio.to_thread(self.msgmgr.sendMsg, f"{self.lessonIdDict[lessonId]['header']}\n消息: 连接关闭")
-            del self.lessonIdDict[lessonId]
+            await asyncio.to_thread(self.msgmgr.sendMsg, f"{lesson['header']}\n消息: 连接关闭")
 
     async def attend_lesson(self):
         if not self.lessonIdNewList: return
@@ -1368,7 +1983,127 @@ class yuketang:
                 if self.examIdDict.get(examId) is exams[examId]:
                     exams[examId]['active'] = '0'
 
-def _generate_batch(folder, questions):
+def lesson_question_key(page, problem):
+    return exam_digest([int(page), {k: v for k, v in problem.items() if k not in ("score", "strict_options")}])
+
+def import_lesson_reply(folder, questions):
+    path = folder / "reply.txt"
+    dest = folder / "model_results.json"
+    if dest.exists() or not path.exists(): return
+    # 只用旧版保存的题面核对旧答案。没有原题面时也标记迁移完成。
+    answers = {}
+    try:
+        problems = ast.literal_eval((folder / "problems.txt").read_text(encoding="utf-8-sig"))
+        reply = ast.literal_eval(path.read_text(encoding="utf-8-sig"))
+        pages = {page: lesson_question_key(page, q) for page, q in problems.items()}
+        pages = {page: k for page, k in pages.items() if k in questions}
+        reply["result"] = [r for r in reply.get("result") or [] if isinstance(r, dict)
+                           and isinstance(r.get("answer_dict"), dict) and {"score", "usedTime", "name"} <= r.keys()]
+        answers = batch_results(reply, pages, {page: questions[k] for page, k in pages.items()})
+    except (OSError, SyntaxError, ValueError, TypeError, KeyError, AttributeError):
+        pass
+    write_json(dest, answers)
+
+def lesson_problems(slides):
+    items, problems = {}, {}
+    for slide in slides:
+        if slide.get("problem") is None: continue
+        page = int(slide["index"])
+        problem = dict(slide["problem"], index=page)
+        problem["problemType"] = int(problem["problemType"])
+        if not problem.get("body"):
+            shapes = (s for s in slide.get("shapes", []) if "Left" in s)
+            problem["body"] = min(shapes, key=lambda s: s["Left"], default={}).get("Text") or "未知问题"
+        options = problem.get("options") or []
+        if any(not isinstance(o, dict) or not isinstance(o.get("key"), str) or not o["key"].strip() for o in options):
+            problem["options"] = options = []
+        items[slide["id"]] = problem
+        problems[page] = {
+            "problemType": problem["problemType"], "strict_options": True,
+            "option_keys": [o["key"] for o in options],
+            "option_values": [str(o["value"]) if o.get("value") is not None else "" for o in options],
+            "num_blanks": len(problem.get("blanks") or []),
+            "pollingCount": int(problem.get("pollingCount", 1)),
+            "score": float(problem.get("score", 0)),
+            "body": problem["body"] if problem["body"] != "未知问题" else ""
+        }
+    return items, problems
+
+def lesson_questions(problems):
+    questions = {}
+    for page, q in problems.items():
+        if q["problemType"] in (1, 2, 3, 6) and not q["option_keys"]: continue
+        if q["problemType"] == 4 and not q["num_blanks"]: continue
+        questions[lesson_question_key(page, q)] = dict(q, page=page)
+    return questions
+
+def lesson_pdf(folder):
+    try:
+        return Path(model_pdf_path(folder))
+    except FileNotFoundError:
+        return folder / "presentation.pdf"
+
+def prepare_lesson_files(folder, slides, problems, stop, active=None):
+    def running():
+        return active() if active else not stop.is_set()
+
+    pdf = lesson_pdf(folder)
+    images = ("long.jpg", "grid.jpg", "rect.jpg")
+    if not active and pdf.exists() and (not problems or all((folder / name).exists() for name in images)):
+        return pdf
+    missing = []
+    for slide in slides:
+        if not slide.get("cover") and not slide.get("lines"): continue
+        try:
+            with Image.open(folder / f"raw_{slide['index']}.jpg") as image:
+                image.verify()
+        except OSError:
+            missing.append(slide)
+    rebuild = False
+    if missing and active:
+        rebuild = prepare_cards_images(folder, missing, active)
+    elif missing:
+        download_images_to_folder(missing, folder, stop)
+    if not running(): return
+    # 上轮可能在补齐原图后中断，合成文件仍是旧版。
+    latest = max((p.stat().st_mtime_ns for p in folder.glob("raw_*.jpg")), default=0) if active else 0
+
+    def outdated(path):
+        return rebuild or not path.exists() or (latest and path.stat().st_mtime_ns < latest)
+
+    with TemporaryDirectory(dir=folder) as tmp:
+        if outdated(pdf):
+            path = Path(tmp) / "slides.pdf"
+            images_to_pdf(folder, path, len(slides) if active else 0)
+            if path.exists() and running():
+                path.replace(pdf)
+        if not problems: return pdf
+        for kind, name in enumerate(images, 2):
+            if not running(): return
+            if outdated(folder / name):
+                concat_vertical_cv(folder, kind, 100, list(problems), True, tmp)
+                path = Path(tmp) / name
+                if path.exists() and running():
+                    path.replace(folder / name)
+    return pdf
+
+def batch_results(reply, pages, problems):
+    results = {}
+    for page, key in pages.items():
+        values = normalize_page_answer(reply["best_answer"].get(page), problems[page])
+        if values:
+            votes = [[f"[{r['score']}, {r['usedTime']}] {r['name']}", r["answer_dict"][page]]
+                     for r in reply.get("result", []) if page in r["answer_dict"]]
+            results[key] = {"best": values, "votes": votes}
+    return results
+
+def _generate_batch(folder, questions, lesson):
+    if lesson:
+        # 课堂保留原始课件作为上下文，只请求本轮缺答页。
+        pages = {q["page"]: key for key, q in questions.items()}
+        problems = {page: questions[k] for page, k in pages.items()}
+        reply = LLMManager().generateAnswer(folder, problems)
+        return batch_results(reply, pages, problems)
     with TemporaryDirectory(dir=folder) as tmp:
         work = Path(tmp)
         pages = render_questions(work, questions, work / "questions.pdf", batch=True)
@@ -1379,14 +2114,7 @@ def _generate_batch(folder, questions):
         for kind in (2, 3, 4):
             concat_vertical_cv(tmp, kind, 100, list(pages), False)
         reply = LLMManager().generateAnswer(tmp)
-        results = {}
-        for page, key in pages.items():
-            values = reply["best_answer"].get(page, [])
-            if values and normalize_page_answer(values, problems[page]) == values:
-                votes = [[f"[{r['score']}, {r['usedTime']}] {r['name']}", r["answer_dict"][page]]
-                         for r in reply.get("result", []) if page in r["answer_dict"]]
-                results[key] = {"best": values, "votes": votes}
-        return results
+        return batch_results(reply, pages, problems)
 
 def complete_answer(result):
     return bool(result and all(result["best"]))
@@ -1397,20 +2125,21 @@ def valid_question(question, key):
     except (KeyError, TypeError, ValueError, AttributeError):
         return False
 
-def cached_answers(folder, questions):
+def cached_answers(folder, questions, lesson=False):
     cached = read_json(folder / "model_results.json")
     answers = {}
     for key, q in questions.items():
         result = cached.get(key)
         if not isinstance(result, dict): continue
         values = result.get("best")
-        problem = exam_problem(q)
+        problem = q if lesson else exam_problem(q)
         if not values or normalize_page_answer(values, problem) != values: continue
-        # 老版本只缓存完整答案。新缓存同时验证首次选项顺序。
-        if "options" in result:
-            if result["options"] != exam_digest(q["Options"]): continue
-        elif not complete_answer(result):
-            continue
+        # 课堂的键已包含页码和选项顺序。考试另行核对首次选项顺序。
+        if not lesson:
+            if "options" in result:
+                if result["options"] != exam_digest(q["Options"]): continue
+            elif not complete_answer(result):
+                continue
         votes = result.get("votes")
         if not isinstance(votes, list):
             votes = []
@@ -1419,56 +2148,68 @@ def cached_answers(folder, questions):
         answers[key] = {"best": values, "votes": votes}
     return answers
 
-async def _run_batch(folder, questions, notify):
+async def _run_batch(folder, questions, notify, lesson, title):
     try:
-        answers = await asyncio.to_thread(_generate_batch, folder, questions)
+        answers = await asyncio.to_thread(_generate_batch, folder, questions, lesson)
         if answers:
-            previous = cached_answers(folder, questions)
-            registered = read_json(folder / "questions.json")
+            previous = cached_answers(folder, questions, lesson)
+            registered = None if lesson else read_json(folder / "questions.json")
             path = folder / "model_results.json"
             cached = read_json(path)
             for key, result in answers.items():
-                q = questions[key]
-                if q != registered.get(key): continue
-                result["options"] = exam_digest(q["Options"])
-                if key in previous and questions[key]["ProblemType"] == 4:
+                if not lesson:
+                    q = questions[key]
+                    if q != registered.get(key): continue
+                    result["options"] = exam_digest(q["Options"])
+                if key in previous and not complete_answer(previous[key]):
                     result["best"] = [a or b for a, b in zip(previous[key]["best"], result["best"])]
                 cached[key] = result
             write_json(path, cached)
     except Exception as exc:
-        await asyncio.to_thread(notify, f"试卷 {folder.parent.name} 模型处理失败: {exc}")
+        error = f"{title} 模型处理失败: {exc}"
+        if lesson:
+            return error
+        await asyncio.to_thread(notify, error)
     finally:
         now = time.monotonic()
         for key in questions:
-            _exam_tasks.pop((folder, key), None)
-            _exam_retry_after[folder, key] = now + 60
+            _model_tasks.pop((folder, key), None)
+            _model_retry_after[folder, key] = now + 60
 
-async def exam_answers(folder, questions, notify=print, *, wait=True):
-    answers = cached_answers(folder, questions)
+async def model_answers(folder, questions, notify=print, *, wait=True, lesson=False, title=None):
+    answers = cached_answers(folder, questions, lesson)
+    if not title:
+        title = f"课件 {folder.name}" if lesson else f"试卷 {folder.parent.name}"
     if not any(model.get("enabled") for model in llm_models):
         if wait and any(not complete_answer(answers.get(k)) for k in questions):
-            await asyncio.to_thread(notify, f"试卷 {folder.parent.name} 缺少答案，未启用模型")
+            await asyncio.to_thread(notify, f"{title} 缺少答案，未启用模型")
         return answers
     now = time.monotonic()
-    for pending_key, deadline in list(_exam_retry_after.items()):
+    for pending_key, deadline in list(_model_retry_after.items()):
         if deadline <= now:
-            del _exam_retry_after[pending_key]
+            del _model_retry_after[pending_key]
     pending, tasks = {}, set()
     for key, q in questions.items():
         if complete_answer(answers.get(key)): continue
-        task = _exam_tasks.get((folder, key))
+        task = _model_tasks.get((folder, key))
         if task:
             tasks.add(task)
-        elif (folder, key) not in _exam_retry_after:
+        elif (folder, key) not in _model_retry_after:
+            if lesson and key in answers and q["problemType"] == 4:
+                missing = [i for i, value in enumerate(answers[key]["best"], 1) if not value]
+                q = dict(q, missing_blanks=missing)
             pending[key] = q
     if pending:
-        task = asyncio.create_task(_run_batch(folder, pending, notify))
+        task = asyncio.create_task(_run_batch(folder, pending, notify, lesson, title))
         for key in pending:
-            _exam_tasks[folder, key] = task
+            _model_tasks[folder, key] = task
         tasks.add(task)
     if wait and tasks:
-        await asyncio.gather(*(asyncio.shield(t) for t in tasks))
-        return cached_answers(folder, questions)
+        errors = await asyncio.gather(*(asyncio.shield(t) for t in tasks))
+        for error in errors:
+            if error:
+                await asyncio.to_thread(notify, error)
+        return cached_answers(folder, questions, lesson)
     return answers
 
 async def _handle_ykt_one(ykt):
@@ -1487,13 +2228,27 @@ async def _handle_ykt_one(ykt):
                 await ws.close()
             except Exception as e:
                 print(f"关闭 websocket 失败: {e}")
-        ykt.lessonIdDict.pop(lessonId, None)
+        lesson = ykt.lessonIdDict.pop(lessonId, None)
+        if lesson:
+            ykt.stop_lesson_answers(lesson)
 
     asyncio.create_task(ykt.attend_lesson())
 
-    ykt.courseList = await asyncio.to_thread(ykt.get_course_list)
-    if ykt.lessonConfig["autoReadAnnouncements"] and ykt.courseList and ykt.announcementTask is None:
-        ykt.announcementTask = asyncio.create_task(ykt.poll_announcements())
+    try:
+        ykt.courseList = await asyncio.to_thread(ykt.get_course_list)
+        ykt.courseListFailed = False
+    except Exception as exc:
+        if not ykt.courseListFailed:
+            ykt.courseListFailed = True
+            hint = "，继续使用上次结果" if ykt.courseList else ""
+            await asyncio.to_thread(ykt.msgmgr.sendMsg, f"班级列表获取失败{hint}: {exc}")
+
+    if ykt.courseList:
+        for option, poll in (("autoReadAnnouncements", ykt.poll_announcements),
+                             ("autoOnlineLearning", ykt.poll_online_learning)):
+            task = ykt.lessonTasks.get(option)
+            if ykt.lessonConfig[option] and (task is None or task.done()):
+                ykt.lessonTasks[option] = asyncio.create_task(poll())
     ready = await ykt.get_exam(ykt.courseList)
     asyncio.create_task(ykt.attend_exam())
     return [(i, ykt.examIdDict[i]) for i in ready]
@@ -1546,7 +2301,7 @@ async def _sync_exam_group(group, masters, checked, first_poll):
     names = {entry.get("classroom_name") for _, _, entry in group}
     ready = {user: entry for user, _, entry in group}
     sources = []
-    if any(u.examConfig["isSlave"] and u.examConfig["an"] for u in ready):
+    if any(u.examConfig["isSlave"] and u.examConfig["autoSubmitAnswers"] for u in ready):
         for master in masters:
             if master.domain != first.domain: continue
             if master in ready:
@@ -1593,6 +2348,9 @@ async def _sync_exam_group(group, masters, checked, first_poll):
 
 async def ykt_users():
     ykts = [yuketang(user, idx) for idx, user in enumerate(users) if user.get('enabled', False)]
+    if not ykts:
+        print("没有启用账号，请先在 config.json 中启用至少一个账号。")
+        return
     sync_tasks = {}
     while True:
         await _handle_ykt_round(ykts, sync_tasks)

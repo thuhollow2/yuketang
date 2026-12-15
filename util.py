@@ -4,20 +4,22 @@ import json
 import os
 import re
 import shutil
-import time
 import freetype
 import math
 import qrcode
-from html import unescape
+from html import escape, unescape
+from urllib.parse import parse_qsl, urlsplit
+from io import BytesIO
 from unicodedata import normalize
 from PIL import Image, ImageDraw, ImageFont
 from datetime import datetime, timedelta
 from email.utils import parsedate_to_datetime
-from tempfile import NamedTemporaryFile
+from tempfile import NamedTemporaryFile, TemporaryDirectory
+from threading import Event
 from pytz import timezone
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from collections import Counter
-from draw import compose_from_strlist, IMG_TAG_RE, image_attrs
+from draw import compose_from_strlist, IMG_TAG_RE, image_attrs, FONT_PATH
 
 current_dir = os.path.dirname(os.path.abspath(__file__))
 home_dir = os.environ.get("YUKETANG_HOME", current_dir)
@@ -134,55 +136,54 @@ def clear_folder(folder_path):
         print(f"删除 {folder_path} 时发生错误。原因: {e}")
     os.makedirs(folder_path)
 
-def download_image(item, folder, retry_delay=5, backoff=1.5, max_delay=60):
+def download_image(item, folder, stop=None, stop_on_limit=False):
     if not item.get('cover'):
         return
-    url = item['cover']
+    stop = stop or Event()
     file_path = os.path.join(folder, f"raw_{item['index']}.jpg")
-    delay = max(1, int(retry_delay))
-
-    while True:
+    for delay in (0, 5, 7):
+        if stop.wait(delay): return
         try:
-            response = requests.get(url, timeout=timeout)
-            if response.status_code == 200 and response.content:
-                with open(file_path, 'wb') as f:
-                    f.write(response.content)
-                return
-            else:
-                print(f"下载图片 {item.get('index')} 失败: HTTP {response.status_code}, {len(response.content) if response.content else 0} bytes")
+            response = requests.get(item['cover'], timeout=timeout)
+            if stop.is_set(): return
+            if stop_on_limit and response.status_code == 429:
+                response.raise_for_status()
+            if response.status_code != 200:
+                print(f"下载图片 {item['index']} 失败: HTTP {response.status_code}")
+                continue
+            with Image.open(BytesIO(response.content)) as image:
+                image.load()
+        except requests.HTTPError:
+            raise
         except Exception as e:
-            print(f"下载图片 {item.get('index')} 时发生错误: {e}")
+            print(f"下载图片 {item['index']} 时发生错误: {e}")
+            continue
+        with TemporaryDirectory(dir=folder) as tmp:
+            path = os.path.join(tmp, 'slide.jpg')
+            with open(path, 'wb') as f:
+                f.write(response.content)
+            if stop.is_set(): return
+            os.replace(path, file_path)
+        return True
 
-        # 失败后等待再试
-        time.sleep(delay)
-        delay = min(int(delay * backoff), max_delay)
-
-def download_images_to_folder(slides, folder):
-    futures = []
+def download_images_to_folder(slides, folder, stop=None):
     with ThreadPoolExecutor(max_workers=threads) as executor:
-        for item in slides:
-            futures.append(executor.submit(download_image, item, folder))
-        for f in as_completed(futures):
-            try:
-                f.result()
-            except Exception as e:
-                print(f"下载任务异常: {e}")
+        futures = [executor.submit(download_image, item, folder, stop) for item in slides]
+        failed = sum(not f.result() for f in as_completed(futures))
+    if failed and not (stop and stop.is_set()):
+        raise ValueError(f"有 {failed} 页图片未能下载")
 
 def sanitize_filename(name):
     name = re.sub(r'[\x00-\x1f]', '', str(name))
     return re.sub(r'[\\/:*?"<>|]', '_', name)
 
-def images_to_pdf(folder, output_path):
-    if not os.path.exists(folder):
-        print(f"文件夹 {folder} 不存在")
-        return
-
-    image_files = [f for f in os.listdir(folder)
-                   if f.lower().endswith('.jpg') and f.lower().startswith('raw_') and os.path.splitext(f)[0][4:].isdigit()]
-    image_files.sort(key=lambda x: int(os.path.splitext(x)[0][4:]))
-    image_files = [os.path.join(folder, f) for f in image_files]
-
-    images = [Image.open(f).convert('RGB') for f in image_files]
+def images_to_pdf(folder, output_path, page_count=0):
+    files = {int(name[4:-4]): os.path.join(folder, name) for name in os.listdir(folder)
+             if name.startswith("raw_") and name.lower().endswith(".jpg") and name[4:-4].isdigit()}
+    # 独立课件缺页时保留原页码。
+    pages = range(1, page_count + 1) if page_count else sorted(files)
+    images = [Image.open(files[i]).convert("RGB") if i in files else Image.new("RGB", (640, 480), "white")
+              for i in pages]
     if images:
         images[0].save(output_path, save_all=True, append_images=images[1:])
         print(f"PDF文件已生成: {output_path}")
@@ -227,9 +228,8 @@ def format_json_to_text(json_data, list_data):
         body = problem_info.get('body', '未知问题')
         problemType = {1: "单选题", 2: "多选题", 3: "投票题", 4: "填空题", 5: "主观题", 6: "判断题"}.get(problem_info['problemType'], "其它题型")
         text_result += f"PPT: 第{problem_info['index']}页 {problemType} {fmt_num(problem_info.get('score', 0))}分\n问题: {body}\n"
-        if 'options' in problem_info:
-            for option in problem_info['options']:
-                text_result += f"- {option['key']}: {option['value']}\n"
+        for option in problem_info.get('options') or []:
+            text_result += f"- {option['key']}: {option.get('value', '')}\n"
     text_result += "已解锁问题:"
     if not index_data:
         text_result += "\n无"
@@ -237,6 +237,265 @@ def format_json_to_text(json_data, list_data):
         for item in index_data:
             text_result += f"\n- PPT第{item}页"
     return text_result
+
+_MEDIA_URL = re.compile(r"rain://(?:xtvideo|xtaudio|resourcevideo)")
+_MEDIA_PREFIXES = ("rain://xtvideo/id/", "rain://xtaudio/id/", "rain://resourcevideo/")
+
+def get_slide_type(slide):
+    if slide.get("Problem") is not None:
+        return "problem"
+    # 课件详情通常没有 noWatch，按阅读器的 Shapes.URL 规则判断。
+    if slide.get("noWatch") or any(_MEDIA_URL.search(s.get("URL") or "") for s in slide.get("Shapes") or []):
+        return "media"
+    return "normal"
+
+CARD_PROBLEM_TYPES = {
+    "MultipleChoice": 1, "MultipleChoiceMA": 2, "Polling": 3,
+    "AnonymousPolling": 3, "FillBlank": 4, "ShortAnswer": 5,
+}
+
+def cards_text(value, img=False):
+    # 编辑器空行可能只含换行标签、不可断空格或零宽空格。
+    value = re.sub(r"</?(?:div|br|p)\b[^>]*>", "\n", value, flags=re.I)
+    value = re.sub(r"</?(?:span|b|i|u|font|em|strong)\b[^>]*>", "", value, flags=re.I)
+    return convert_body_to_text(value, img).replace("\u200b", "").strip()
+
+def cards_content(shapes):
+    parts = []
+    for shape in shapes or []:
+        lines = [line.get("Html") or "" for p in shape.get("Paragraphs") or [] for line in p.get("Lines") or []]
+        text = next((v for v in ("\n".join(lines), shape.get("Text"))
+                     if isinstance(v, str) and cards_text(v, img=True)), "")
+        url = shape.get("URL") or ""
+        if text:
+            parts.append(text)
+        elif url.startswith(("https://", "http://", "//")):
+            if url.startswith("//"):
+                url = "https:" + url
+            parts.append(f'<img src="{escape(url)}">')
+    return "\n".join(parts)
+
+def cards_image_key(url):
+    # 只保留资源标识和版本，忽略会过期的签名。
+    parsed = urlsplit(url or "")
+    return parsed.netloc, parsed.path, [(k, v) for k, v in parse_qsl(parsed.query) if k in ("id", "v", "version", "rev")]
+
+def cards_has_answer(value):
+    if isinstance(value, str):
+        return bool(cards_text(value, img=True) or re.search(r"<audio\b[^>]*\bsrc=", value, re.I))
+    if isinstance(value, (dict, list)):
+        return any(map(cards_has_answer, value.values() if isinstance(value, dict) else value))
+    return has_answer(value)
+
+def cards_subject_answer(value):
+    if not isinstance(value, dict):
+        return cards_has_answer(value)
+    return any(cards_has_answer(value.get(k)) for k in ("lines", "content", "pics", "audios")) or cards_has_answer(
+        (value.get("attachments") or {}).get("filelist"))
+
+def cards_answered(state, tp):
+    # 外层 id 是题目编号，内层 id 才是作答编号。答错也算已作答。
+    result = state.get("problem_result") or {}
+    answered = cards_subject_answer if tp == 5 else cards_has_answer
+    return bool(result.get("id")) or any(
+        row.get("problem_result_id") or row.get("correct") is not None or answered(row.get("result"))
+        for row in (state, result)
+    )
+
+def cards_slide(page, slide):
+    """将独立课件转换为课堂 PPT 的模型输入，不带入参考答案和个人作答。"""
+    item = {"index": page, "cover": slide.get("Cover")}
+    problem = slide.get("Problem") or {}
+    tp = CARD_PROBLEM_TYPES.get(problem.get("Type"))
+    if not tp or not problem.get("ProblemID"):
+        return item
+    states = slide.get("problem_result"), problem.get("Result"), slide.get("cards_result")
+    item["answered"] = any(cards_answered(state, tp) for state in states if state)
+    item["id"] = problem["ProblemID"]
+    body = cards_content(slide.get("ProblemBodys")) or problem.get("Body") or ""
+    if not isinstance(body, str):
+        return item
+    if not cards_text(body, img=True):
+        body = cards_content(slide.get("Shapes"))
+    lines = [cards_text(body, img=True)]
+    options = []
+    for bullet in problem.get("Bullets") or problem.get("Options") or []:
+        if not isinstance(bullet, dict):
+            return item
+        value = cards_content(bullet.get("Contents")) or bullet.get("Text") or ""
+        if not cards_text(str(value), img=True):
+            value = bullet.get("Value", bullet.get("value"))
+        value = str(value) if value is not None else ""
+        lines.append(cards_text(value, img=True))
+        options.append({"key": bullet.get("Label") or bullet.get("key"), "value": cards_text(value)})
+    item["lines"] = lines
+    item["has_images"] = any(IMG_TAG_RE.search(line) for line in lines)
+    count = (problem.get("PollingCount") or problem.get("Answer")) if tp == 3 else 1
+    item["problem"] = {
+        "problemType": tp, "body": cards_text(body), "options": options,
+        "blanks": problem.get("Blanks") or [], "score": problem.get("Score") or 0,
+        "pollingCount": int(count) if str(count).isdecimal() else 1,
+    }
+    return item
+
+def cards_version(slides):
+    def image_key(match):
+        url = unescape(image_attrs(match.group()).get("src", ""))
+        return exam_digest(cards_image_key(url))
+
+    pages = []
+    for slide in slides:
+        problem = slide.get("problem") or {}
+        lines = [IMG_TAG_RE.sub(image_key, line) for line in slide.get("lines", [])]
+        pages.append((slide.get("id"), cards_image_key(slide["cover"]), lines, problem.get("problemType"),
+                      [o["key"] for o in problem.get("options", [])], len(problem.get("blanks", [])),
+                      problem.get("pollingCount")))
+    return exam_digest(pages)[:16]
+
+def prepare_cards_images(folder, slides, active):
+    """独立课件串行取图。封面不可用时按原页码从题面重建。"""
+    updated = False
+    for slide in slides:
+        if not active(): break
+        if download_image(slide, folder, stop_on_limit=True):
+            updated = True
+            continue
+        lines = slide.get("lines")
+        page = slide["index"]
+        if not lines or not all(lines): continue
+        text = [f"第{page}页", lines[0]]
+        text.extend(f"{o['key']}. {v}" for o, v in zip(slide["problem"]["options"], lines[1:]))
+        try:
+            with TemporaryDirectory(dir=folder) as tmp:
+                path = os.path.join(tmp, "slide.jpg")
+                compose_from_strlist(text, path, serial=True)
+                os.replace(path, os.path.join(folder, f"raw_{page}.jpg"))
+                updated = True
+        except (OSError, ValueError) as exc:
+            if isinstance(exc, requests.HTTPError) and exc.response is not None and exc.response.status_code == 429:
+                raise
+    return updated
+
+def get_slide_media(slide):
+    # 同页重复嵌入的资源只处理一次，优先保留有播放地址的副本。
+    items = {}
+    for shape in slide.get("Shapes") or []:
+        url = shape.get("URL") or ""
+        if not url.startswith(_MEDIA_PREFIXES):
+            continue
+        if url not in items or not get_media_source(items[url]):
+            items[url] = shape
+    return list(items.values())
+
+def get_media_id(url):
+    if url.startswith("rain://resourcevideo/"):
+        return url.removeprefix("rain://resourcevideo/").replace("/", "_")
+    return url.split("/id/", 1)[1]
+
+def get_media_source(media):
+    audio = media.get("file_type") in (2, "2") or (media.get("URL") or "").startswith("rain://xtaudio/")
+    fields = ("playurl", "playurls") if audio else ("playurls", "playurl")
+    for key in fields:
+        sources = media.get(key)
+        if not isinstance(sources, dict):
+            sources = {"quality10": sources}
+        for quality in dict.fromkeys(("quality10", "quality20", *sources)):
+            urls = sources.get(quality)
+            for url in (urls if isinstance(urls, list) else [urls]):
+                if isinstance(url, str) and url.strip():
+                    return url.strip()
+
+class _MediaReader:
+    """按需读取媒体元数据，支持解析器跳到文件尾。"""
+    block_size = 16384
+
+    def __init__(self, url):
+        self.url = url
+        self.position = 0
+        self.head = self._fetch(0, self.block_size)
+        self.start, self.data = 0, self.head
+
+    def _fetch(self, start, length):
+        headers = {"Range": f"bytes={start}-{start + length - 1}", "Accept-Encoding": "identity"}
+        with requests.get(self.url, headers=headers, stream=True, timeout=timeout) as response:
+            if response.status_code == 429:
+                response.raise_for_status()
+            if response.status_code == 206:
+                match = re.fullmatch(r"bytes (\d+)-(\d+)/(\d+)", response.headers.get("Content-Range", ""))
+                if not match or int(match[1]) != start:
+                    raise ValueError("媒体源返回了错误的分段")
+                size = int(match[3])
+            elif response.status_code == 200:
+                if start:
+                    raise ValueError("媒体源不支持分段读取")
+                size = int(response.headers.get("Content-Length", 0))
+            else:
+                raise ValueError(f"媒体源返回 HTTP {response.status_code}")
+            data = response.raw.read(length if size else length + 1)
+            if not size and len(data) > length:
+                raise ValueError("媒体源未返回文件大小")
+            self.size = size or len(data)
+            if len(data) != min(length, self.size - start):
+                raise ValueError("媒体源返回的分段不完整")
+            return data
+
+    def tell(self):
+        return self.position
+
+    def seek(self, offset, whence=0):
+        position = (0, self.position, self.size)[whence] + offset
+        if position < 0:
+            raise OSError("无效的媒体偏移量")
+        self.position = position
+        return self.position
+
+    def read(self, length):
+        start = self.position
+        end = min(start + length, self.size)
+        if end <= start:
+            return b""
+        if end <= len(self.head):
+            data = self.head[start:end]
+        else:
+            if start < self.start or end > self.start + len(self.data):
+                self.data = self._fetch(start, max(self.block_size, end - start))
+                self.start = start
+            data = self.data[start - self.start:end - self.start]
+        self.position += len(data)
+        return data
+
+def get_media_duration(url, video_length=None):
+    try:
+        duration = float(video_length) if not isinstance(video_length, bool) else 0
+    except (TypeError, ValueError, OverflowError):
+        duration = 0
+    if 0 < duration < math.inf:
+        return duration
+
+    from tinytag import TinyTag, TinyTagException
+    try:
+        reader = _MediaReader(url)
+        if reader.head.startswith(b"OggS") and reader.size > len(reader.head):
+            # 普通 Ogg 音频的首、末页包含采样率和最终采样位置。
+            reader.seek(max(len(reader.head), reader.size - 65536))
+            tail = reader.read(65536)
+            if reader.size == len(reader.head) + len(tail):
+                reader = BytesIO(reader.head + tail)
+            else:
+                first_end = reader.head.find(b"OggS", 4)
+                last = tail.rfind(b"OggS")
+                if first_end < 0 or last < 0 or reader.head[14:18] != tail[last + 14:last + 18]:
+                    raise ValueError("无法识别 Ogg 音频首尾页")
+                reader = BytesIO(reader.head[:first_end] + tail[last:])
+        duration = TinyTag.get(file_obj=reader, tags=False).duration
+    except (TinyTagException, requests.RequestException) as exc:
+        cause = exc.__cause__ if isinstance(exc, TinyTagException) else exc
+        if isinstance(cause, (requests.HTTPError, ValueError)):
+            raise cause
+        raise ValueError(f"媒体元数据读取失败: {type(cause or exc).__name__}") from exc
+    if not (duration and 0 < duration < math.inf):
+        raise ValueError("无法获取有效的媒体时长")
+    return duration
 
 def convert_body_to_text(body, img=False):
     def image(match):
@@ -474,7 +733,7 @@ def draw_cn_text_no_pillow(im, text, vpos, k):
     if not isinstance(im, Image.Image):
         raise TypeError("draw_cn_text_no_pillow 现在要求传入 PIL.Image 对象")
 
-    face = freetype.Face("msyh.ttc")
+    face = freetype.Face(FONT_PATH)
     w = im.width
     scale_ref = max(0.6, w / 1200.0)
     font_size = int(64 * scale_ref / k)
@@ -546,7 +805,8 @@ def draw_cn_text_no_pillow(im, text, vpos, k):
         im.paste(black, box, mask_crop)
     return im
 
-def concat_vertical_cv(folder, image_type, quality, questionList, mark):
+def concat_vertical_cv(folder, image_type, quality, questionList, mark, output_dir=None):
+    output_dir = output_dir or folder
     # 收集并排序文件(raw_数字.jpg)
     files = [f for f in os.listdir(folder)
              if f.lower().endswith('.jpg') and f.lower().startswith('raw_') and os.path.splitext(f)[0][4:].isdigit()]
@@ -591,7 +851,7 @@ def concat_vertical_cv(folder, image_type, quality, questionList, mark):
                         im = draw_cn_text_no_pillow(im, txt, 'bottom', k)
 
                     outname = f"resized_{stem}.jpg" if image_type == 0 else f"mark_{stem}.jpg"
-                    im.save(os.path.join(folder, outname), "JPEG")
+                    im.save(os.path.join(output_dir, outname), "JPEG")
             except Exception as e:
                 print(f"跳过无法处理: {p} ({e})")
         return
@@ -676,7 +936,7 @@ def concat_vertical_cv(folder, image_type, quality, questionList, mark):
             except Exception as e:
                 print(f"拼接失败, 跳过: {p} ({e})")
 
-        out_path = os.path.join(folder, "long.jpg")
+        out_path = os.path.join(output_dir, "long.jpg")
         q = int(quality)
 
         try:
@@ -765,7 +1025,7 @@ def concat_vertical_cv(folder, image_type, quality, questionList, mark):
             except Exception as e:
                 print(f"网格粘贴失败, 跳过: {p} ({e})")
 
-        canvas.save(os.path.join(folder, "grid.jpg"), "JPEG", quality=int(quality), optimize=True)
+        canvas.save(os.path.join(output_dir, "grid.jpg"), "JPEG", quality=int(quality), optimize=True)
         return
 
     if image_type == 4:
@@ -831,7 +1091,7 @@ def concat_vertical_cv(folder, image_type, quality, questionList, mark):
             except Exception as e:
                 print(f"网格粘贴失败, 跳过: {p} ({e})")
 
-        out_path = os.path.join(folder, "rect.jpg")
+        out_path = os.path.join(output_dir, "rect.jpg")
         q = int(quality)
         try:
             canvas.save(out_path, "JPEG", quality=q, optimize=True)

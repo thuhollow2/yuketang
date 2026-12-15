@@ -6,3 +6,4 @@ freetype-py
 chaquopy-freetype
 qrcode
 Pillow
+tinytag

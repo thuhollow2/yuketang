@@ -4,7 +4,7 @@ plugins {
     id "com.chaquo.python"
 }
 
-def defaultAppVersion = "0.1.4"
+def defaultAppVersion = "0.1.5"
 def envAppVersion = System.getenv("APP_VERSION")
 def resolvedAppVersion = envAppVersion ? envAppVersion.replaceFirst(/^v/, "") : defaultAppVersion
 if (!(resolvedAppVersion ==~ /\d+\.\d+\.\d+/)) {
@@ -42,6 +42,7 @@ android {
         targetSdk 35
         versionCode resolvedVersionCode.toInteger()
         versionName resolvedAppVersion
+        buildConfigField "String", "DEFAULT_CONFIG", groovy.json.JsonOutput.toJson(file("src/main/python/config.json").getText("UTF-8"))
 
         ndk {
             abiFilters "arm64-v8a", "x86_64"

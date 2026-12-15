@@ -19,7 +19,6 @@ _original_stderr = sys.stderr
 _original_open = builtins.open
 _original_freetype_face = freetype.Face
 _original_truetype = ImageFont.truetype
-_runtime_config_path = None
 
 
 def _stop_flag_path():
@@ -106,9 +105,6 @@ def _copy_file_contents(source, target):
 
 
 def _patch_config_open(config_path):
-    global _runtime_config_path
-    _runtime_config_path = config_path
-
     def _open(file, *args, **kwargs):
         target = file
         if isinstance(file, os.PathLike):
@@ -184,8 +180,7 @@ def _prepare_home(files_dir):
     os.makedirs(home, exist_ok=True)
     data_dir = os.path.join(home, "data")
     os.makedirs(data_dir, exist_ok=True)
-    for name in ("config.json",):
-        _copy_if_missing(home, name)
+    _copy_if_missing(home, "config.json")
     _ensure_config_defaults(home)
     runtime_config = os.path.join(home, "config.runtime.json")
     _copy_file_contents(os.path.join(home, "config.json"), runtime_config)
@@ -204,22 +199,16 @@ def _prepare_home(files_dir):
     return home
 
 
-def _migrate_runtime_files(home, data_dir):
-    os.makedirs(data_dir, exist_ok=True)
-
-
 async def _run_forever():
     import yuketang as ykt_mod
     os.chdir(_home)
 
-    data_dir = os.path.join(_home, "data")
     ykts = [
         ykt_mod.yuketang(user, idx)
         for idx, user in enumerate(ykt_mod.users)
         if user.get("enabled", False)
     ]
     if not ykts:
-        _migrate_runtime_files(_home, data_dir)
         _write_status("stopped", "No enabled users", 0)
         _log("Runner did not start: no enabled users")
         _log("Runner 结束")
@@ -228,26 +217,21 @@ async def _run_forever():
     _log(f"Runner started with {len(ykts)} enabled user(s)")
     sync_tasks = {}
     while not _stop_requested:
-        _migrate_runtime_files(_home, data_dir)
         _write_status("running", "Checking users", len(ykts))
         await ykt_mod._handle_ykt_round(ykts, sync_tasks)
-        _migrate_runtime_files(_home, data_dir)
         _write_status("running", "Sleeping", len(ykts))
         for _ in range(30):
             if _stop_requested:
-                _migrate_runtime_files(_home, data_dir)
                 _write_status("stopped", "Stop requested", len(ykts))
                 _log("Runner 结束")
                 return
             await asyncio.sleep(1)
-    _migrate_runtime_files(_home, data_dir)
     _write_status("stopped", "Runner stopped", len(ykts))
     _log("Runner 结束")
 
 
-def _runner(files_dir):
+def _runner():
     try:
-        _prepare_home(files_dir)
         asyncio.run(_run_forever())
     except Exception as exc:
         _write_status("error", str(exc))
@@ -263,7 +247,7 @@ def start(files_dir):
     _stop_requested = False
     _prepare_home(files_dir)
     _write_status("starting", "Starting runner")
-    _thread = threading.Thread(target=_runner, args=(files_dir,), daemon=True)
+    _thread = threading.Thread(target=_runner, daemon=True)
     _thread.start()
     return "started"
 

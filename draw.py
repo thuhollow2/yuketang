@@ -13,7 +13,7 @@ CANVAS_W, CANVAS_H = 1280, 960
 TEXT_PADDING_Y = 24
 LINE_SPACING = 10
 FONT_SIZE = 48
-FONT_PATH = "msyh.ttc"
+FONT_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "msyh.ttc")
 MIN_FONT = 10
 MIN_LINE_SPACING = 0
 MIN_TEXT_PADDING_Y = 0
@@ -221,11 +221,11 @@ def render_pre(pre, font, imgs, out_w):
             y += h_s
     return img
 
-def compose_from_strlist(str_list, out_path) -> bool:
+def compose_from_strlist(str_list, out_path, *, serial=False) -> bool:
     """保存合成图，返回所有图片是否均成功加载。"""
     items = parse_items(str_list)
     urls = {p for t, p in items if t == "img"}
-    imgs = prefetch_images(urls)
+    imgs = {url: load_image(url) for url in urls} if serial else prefetch_images(urls)
     complete = len(imgs) == len(urls)
     if not complete:
         items = [

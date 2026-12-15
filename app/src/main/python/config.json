@@ -1,6 +1,44 @@
 {
   "yuketang": {
-    "users": [],
+    "users": [
+      {
+        "name": "测试账号",
+        "enabled": false,
+        "domain": "www.yuketang.cn",
+        "lesson": {
+          "classroomWhiteList": [],
+          "classroomBlackList": [],
+          "classroomStartTimeDict": {
+            "测试班级1": {
+              "1": "08:00",
+              "2": "13:30"
+            }
+          },
+          "autoLocationCheckin": false,
+          "autoReadAnnouncements": false,
+          "useAI": false,
+          "autoOnlineLearning": false,
+          "autoSubmitAnswers": false,
+          "sendSlides": false,
+          "notifySlideChanges": false
+        },
+        "exam": {
+          "classroomWhiteList": [
+            "测试班级1"
+          ],
+          "useAI": false,
+          "autoSubmitAnswers": false,
+          "sendPaper": false,
+          "isMaster": false,
+          "isSlave": false,
+          "x_access_token": ""
+        },
+        "other": {
+          "classroomCodeList": []
+        },
+        "services": []
+      }
+    ],
     "timeout": 30
   },
   "send": {

@@ -67,19 +67,20 @@ class LLMManager:
             "answer": answer,
         }
 
-    def generateAnswer(self, folder):
+    def generateAnswer(self, folder, problems=None):
         reply = {"result": [], "best_answer": {}, "errors": [], "missing": []}
 
         def report(model, stage, detail):
             reply["errors"].append({"model": model, "stage": stage, "detail": detail})
             print(f"[{model}] {stage}: {detail}")
 
-        try:
-            with open(os.path.join(folder, "problems.txt"), "r", encoding="utf-8") as f:
-                problems = ast.literal_eval(f.read().strip())
-        except (OSError, SyntaxError, ValueError) as exc:
-            report("-", "problem", f"无法读取 problems.txt：{exc}")
-            return reply
+        if problems is None:
+            try:
+                with open(os.path.join(folder, "problems.txt"), "r", encoding="utf-8") as f:
+                    problems = ast.literal_eval(f.read().strip())
+            except (OSError, SyntaxError, ValueError) as exc:
+                report("-", "problem", f"无法读取 problems.txt：{exc}")
+                return reply
         reply["missing"] = list(problems)
         if not problems:
             report("-", "problem", "没有题目")
@@ -214,14 +215,18 @@ def convert_problems_to_query(problems):
             else:
                 query_part += "题目参考该页内容,"
             numbers = details.get("blank_numbers") or range(1, details["num_blanks"] + 1)
-            if details.get("strict_options"):
+            if details.get("missing_blanks"):
+                labels = "、".join(f"[填空{i}]" for i in details["missing_blanks"])
+                query_part += f'本轮只回答{labels}，按原题顺序返回，其他位置保留空字符串 ""'
+            elif details.get("strict_options"):
                 labels = "、".join(f"[填空{i}]" for i in numbers)
                 query_part += f'请按{labels}的顺序逐空回答，无法确定的空请在原位置保留空字符串 ""'
             elif details['num_blanks'] > 1:
                 query_part += f"你应该在\"[填空1]\"至\"[填空{details['num_blanks']}]\"处填上共{details['num_blanks']}个答案"
             else:
                 query_part += f"你应该在\"[填空1]\"处填上1个答案"
-            format_part += json.dumps([f"[填空{i}]答案" for i in numbers], ensure_ascii=False)
+            missing = details.get("missing_blanks") or numbers
+            format_part += json.dumps([f"[填空{i}]答案" if i in missing else "" for i in numbers], ensure_ascii=False)
         elif tp == 5:
             query_part += "主观题,"
             if details.get('body').strip():
@@ -266,7 +271,7 @@ def normalize_page_answer(values, problem):
     tp = problem["problemType"]
     if tp in (1, 2, 3, 6):
         options = [key for key in problem["option_keys"] if key in values]
-        # 考试按题缓存，不能把含无效选项的结果截断后当成有效答案。
+        # 按题缓存时，不能把含无效选项的结果截断后当成有效答案。
         if problem.get("strict_options") and (len(options) != len(values) or (tp in (1, 6) and len(values) != 1)):
             return []
         if tp in (1, 6):
@@ -275,6 +280,12 @@ def normalize_page_answer(values, problem):
             return []
         return options
     if tp == 4:
+        missing = problem.get("missing_blanks")
+        if missing and len(values) == len(missing):
+            filled = [""] * problem["num_blanks"]
+            for i, value in zip(missing, values):
+                filled[i - 1] = value
+            values = filled
         if len(values) != problem["num_blanks"]:
             return []
         if problem.get("strict_options"):
@@ -332,11 +343,20 @@ def convert_answer_to_dict(answer, problems):
         for page, values in answers.items() if values
     }
 
+def model_pdf_path(folder):
+    for name in ("presentation.pdf", "questions.pdf"):
+        path = os.path.join(folder, name)
+        if os.path.isfile(path):
+            return path
+    # 兼容旧课件目录，排除推送时生成的单页和多页分卷。
+    for name in sorted(os.listdir(folder)):
+        path = os.path.join(folder, name)
+        if name.lower().endswith(".pdf") and not re.search(r"_\d+(?:-\d+)?$", name[:-4]) and os.path.isfile(path):
+            return path
+    raise FileNotFoundError(f"目录 {folder} 中没有完整的 PDF 文件")
+
 def upload_openai_file(folder, config):
-    files = [f for f in os.listdir(folder) if f.lower().endswith('.pdf')]
-    if not files:
-        raise FileNotFoundError(f"目录 {folder} 中没有PDF文件")
-    filepath = os.path.join(folder, files[0])
+    filepath = model_pdf_path(folder)
     with open(filepath, "rb") as f:
         files ={
             "file": (os.path.basename(filepath), f.read(), "application/pdf")
@@ -378,10 +398,7 @@ def generate_openai_answer(query, folder, config):
     return text
 
 def upload_claude_file(folder, config):
-    files = [f for f in os.listdir(folder) if f.lower().endswith('.pdf')]
-    if not files:
-        raise FileNotFoundError(f"目录 {folder} 中没有PDF文件")
-    filepath = os.path.join(folder, files[0])
+    filepath = model_pdf_path(folder)
     headers = {
         "x-api-key": config['apiKey'],
         "anthropic-version": "2023-06-01",
@@ -427,10 +444,7 @@ def generate_claude_answer(query, folder, config):
     return text
 
 def upload_grok_file(folder, config):
-    files = [f for f in os.listdir(folder) if f.lower().endswith('.pdf')]
-    if not files:
-        raise FileNotFoundError(f"目录 {folder} 中没有PDF文件")
-    filepath = os.path.join(folder, files[0])
+    filepath = model_pdf_path(folder)
     headers = {
         "Authorization": f"Bearer {config['apiKey']}"
     }
@@ -474,10 +488,7 @@ def generate_grok_answer(query, folder, config):
     return text
 
 def upload_gemini_file(folder, config):
-    files = [f for f in os.listdir(folder) if f.lower().endswith('.pdf')]
-    if not files:
-        raise FileNotFoundError(f"目录 {folder} 中没有PDF文件")
-    filepath = os.path.join(folder, files[0])
+    filepath = model_pdf_path(folder)
     with open(filepath, "rb") as f:
         data = f.read()
     display_name = os.path.basename(filepath)
@@ -552,10 +563,7 @@ def generate_cloudflare_answer(query, folder, config):
     return text
 
 def generate_openrouter_answer(query, folder, config):
-    files = [f for f in os.listdir(folder) if f.lower().endswith('.pdf')]
-    if not files:
-        raise FileNotFoundError(f"目录 {folder} 中没有PDF文件")
-    filepath = os.path.join(folder, files[0])
+    filepath = model_pdf_path(folder)
     with open(filepath, "rb") as f:
         b64 = base64.b64encode(f.read()).decode("utf-8")
     data_uri = f"data:application/pdf;base64,{b64}"
@@ -839,10 +847,7 @@ def generate_volcengine_answer(query, folder, config):
     return text
 
 def generate_poloapi_answer(query, folder, config):
-    files = [f for f in os.listdir(folder) if f.lower().endswith('.pdf')]
-    if not files:
-        raise FileNotFoundError(f"目录 {folder} 中没有PDF文件")
-    filepath = os.path.join(folder, files[0])
+    filepath = model_pdf_path(folder)
     with open(filepath, "rb") as f:
         b64 = base64.b64encode(f.read()).decode("utf-8")
     data_uri = f"data:application/pdf;base64,{b64}"
@@ -1034,10 +1039,7 @@ def generate_sensecore_answer(query, folder, config):
     return text
 
 def upload_mistral_file(folder, config):
-    files = [f for f in os.listdir(folder) if f.lower().endswith('.pdf')]
-    if not files:
-        raise FileNotFoundError(f"目录 {folder} 中没有PDF文件")
-    filepath = os.path.join(folder, files[0])
+    filepath = model_pdf_path(folder)
     with open(filepath, "rb") as f:
         files ={
             "file": (os.path.basename(filepath), f.read(), "application/pdf")

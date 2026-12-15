@@ -5,3 +5,4 @@ websockets
 freetype-py
 qrcode
 Pillow
+tinytag

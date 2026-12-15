@@ -3,8 +3,6 @@
 <details>
 <summary><code>Android</code>（<a href="https://github.com/thuhollow2/yuketang/releases/latest">可直接安装软件“雨课堂助手”</a>）</summary>
 
-雨课堂助手每次冷启动时会静默检查更新。若有新版本，点击首页“服务状态”右侧的版本提示，即可在浏览器中打开 GitHub 最新发布页。
-
 ## 安装 Termux
 
 Termux 是一个面向 Android 的开源终端仿真器和 Linux 环境应用。它通过应用包管理系统提供了一系列 Unix 软件包，可以直接在 Android 设备上运行，详细介绍及安装方法移步[官网](https://termux.dev/cn/index.html)，使用需要一定 Linux 基础
@@ -81,7 +79,7 @@ pip install -r requirements.txt
 ---
 # 运行
 
-在项目根目录下，执行
+在项目根目录下执行
 
 ```shell
 python main.py
@@ -96,57 +94,28 @@ python main.py
     "yuketang": {
         "users": [
             {
-                "name": "user1",
+                "name": "测试账号",
                 "enabled": false,
                 "domain": "www.yuketang.cn",
                 "lesson": {
-                    "classroomWhiteList": ["未央.机器学习", "未央.深度学习"],
+                    "classroomWhiteList": [],
                     "classroomBlackList": [],
                     "classroomStartTimeDict": {
-                        "未央.机器学习": {"1": "08:00", "2": "13:30"},
-                        "未央.深度学习": {"1": "13:30"}
+                        "测试班级1": {"1": "08:00", "2": "13:30"}
                     },
-                    "locationCheckin": false,
+                    "autoLocationCheckin": false,
                     "autoReadAnnouncements": false,
-                    "llm": false,
-                    "an": false,
-                    "ppt": false,
-                    "si": false
+                    "useAI": false,
+                    "autoOnlineLearning": false,
+                    "autoSubmitAnswers": false,
+                    "sendSlides": false,
+                    "notifySlideChanges": false
                 },
                 "exam": {
-                    "classroomWhiteList": ["未央.机器学习"],
-                    "llm": false,
-                    "an": false,
-                    "paper": false,
-                    "isMaster": false,
-                    "isSlave": false,
-                    "x_access_token": ""
-                },
-                "services": ["dingtalk", "feishu"]
-            },
-            {
-                "name": "user2",
-                "enabled": false,
-                "domain": "www.yuketang.cn",
-                "lesson": {
-                    "classroomWhiteList": ["未央.机器学习", "未央.深度学习"],
-                    "classroomBlackList": [],
-                    "classroomStartTimeDict": {
-                        "未央.机器学习": {"1": "08:00", "2": "13:30"},
-                        "未央.深度学习": {"1": "13:30"}
-                    },
-                    "locationCheckin": false,
-                    "autoReadAnnouncements": false,
-                    "llm": false,
-                    "an": false,
-                    "ppt": false,
-                    "si": false
-                },
-                "exam": {
-                    "classroomWhiteList": ["未央.机器学习"],
-                    "llm": false,
-                    "an": false,
-                    "paper": false,
+                    "classroomWhiteList": ["测试班级1"],
+                    "useAI": false,
+                    "autoSubmitAnswers": false,
+                    "sendPaper": false,
                     "isMaster": false,
                     "isSlave": false,
                     "x_access_token": ""
@@ -200,11 +169,11 @@ python main.py
     "llm": {
         "models": [
             {
-                "name": "openai-gpt-6-astra",
+                "name": "openai-gpt-6.2-sol",
                 "enabled": false,
                 "type": "openai",
                 "apiKey": "####",
-                "model": "gpt-6-astra",
+                "model": "gpt-6.2-sol",
                 "prompt": "You are a helpful assistant.",
                 "temperature": 1,
                 "score": 100
@@ -448,7 +417,7 @@ python main.py
     },
     "util": {
         "timezone": "Asia/Shanghai",
-        "threads": 20,
+        "threads": 10,
         "timeout": 30
     }
 }
@@ -542,7 +511,7 @@ python main.py
 
    班级星期内各日最早进入时间。班级名采用完全匹配；使用指定时区，周一-周日对应 `1 - 7`，时间格式为 `HH:MM`；当日时间值不为空且此时早于该值不签到，数字或时间为空不启用
 
-   - <code>locationCheckin</code>
+   - <code>autoLocationCheckin</code>
 
    是否自动位置签到
 
@@ -550,21 +519,25 @@ python main.py
 
    是否自动阅读未读公告。启用后，程序首次启动检查一次，之后每 10 分钟检查一次
 
-   - <code>llm</code>
+   - <code>useAI</code>
 
-   是否使用大语言模型生成答案
+   是否使用 AI 为课堂和线上课件中的题目生成答案
 
-   - <code>an</code>
+   - <code>autoOnlineLearning</code>
 
-   是否自动答题
+   是否自动线上学习。启用后，程序启动时检查一次，之后每 10 分钟检查一次，仅处理未截止且未完成的独立课件。小组或临时组的主观题只提供参考答案，不自动提交
 
-   - <code>ppt</code>
+   - <code>autoSubmitAnswers</code>
 
-   是否发送 PPT 文件
+   是否自动提交课堂和线上课件中的答案
 
-   - <code>si</code>
+   - <code>sendSlides</code>
 
-   是否实时推送 PPT 进度
+   是否推送课堂课件的 PDF 文件
+
+   - <code>notifySlideChanges</code>
+
+   是否在课堂翻页时实时推送页码。关闭后，每次加载或更新课件时只推送一次页码
 
  - <code>exam</code>考试答题配置：
 
@@ -572,17 +545,17 @@ python main.py
 
    考试班级白名单，按班级名完全匹配。留空时关闭考试功能
 
-   - <code>llm</code>
+   - <code>useAI</code>
 
-   是否使用大语言模型生成答案
+   是否使用 AI 生成考试答案
 
-   - <code>an</code>
+   - <code>autoSubmitAnswers</code>
 
-   是否自动答题
+   是否将生成或同步的答案自动保存到考试系统。此开关不会自动交卷
 
-   - <code>paper</code>
+   - <code>sendPaper</code>
 
-   是否发送试卷文件
+   是否推送试卷的 PDF 文件
 
    - <code>isMaster</code>
 

@@ -90,6 +90,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.DialogProperties
+import cn.yuketang.runner.BuildConfig.DEFAULT_CONFIG
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -274,7 +275,8 @@ private fun HomeScreen(homeDir: File, update: String?, onStart: () -> Unit, onSt
 
     val configFile = File(homeDir, "config.json")
     val state = status.optString("state", "stopped")
-    val enabledUsers = status.optInt("enabled_users", countEnabledUsers(configFile))
+    val configuredUsers = remember(configFile.lastModified()) { countEnabledUsers(configFile) }
+    val enabledUsers = if (state == "running") status.optInt("enabled_users", configuredUsers) else configuredUsers
     val pendingQrFiles = remember(qrRefreshTick, fileTime(configFile)) { pendingQrFiles(homeDir) }
     val starting = state == "starting"
     val running = state == "running"
@@ -364,20 +366,23 @@ private fun HomeScreen(homeDir: File, update: String?, onStart: () -> Unit, onSt
 private fun ConfigScreen(homeDir: File) {
     val configFile = File(homeDir, "config.json")
     var selected by remember { mutableStateOf(ConfigTab.Users) }
-    var configText by remember { mutableStateOf(readText(configFile, DEFAULT_CONFIG)) }
+    var savedText by remember { mutableStateOf(readText(configFile, "")) }
+    var draft by remember { mutableStateOf<String?>(null) }
     var message by remember { mutableStateOf("") }
-    val config = remember(configText) { runCatching { JSONObject(configText) }.getOrElse { JSONObject(DEFAULT_CONFIG) } }
+    val config = remember(savedText) { runCatching { parseConfig(savedText) }.getOrNull() }
 
     fun reload() {
-        configText = readText(configFile, DEFAULT_CONFIG)
+        savedText = readText(configFile, "")
+        draft = null
+        message = ""
     }
 
     fun saveConfig(next: JSONObject, ok: String) {
-        ensureConfigDefaults(next)
-        configFile.parentFile?.mkdirs()
-        configFile.writeText(next.toString(2) + "\n", Charsets.UTF_8)
-        configText = next.toString(2)
-        message = ok
+        val text = next.toString(2)
+        configFile.writeText(text + "\n", Charsets.UTF_8)
+        savedText = text
+        draft = null
+        message = "$ok。若服务正在运行，请重启服务以应用更改。"
     }
 
     Column(modifier = Modifier.fillMaxSize()) {
@@ -403,12 +408,13 @@ private fun ConfigScreen(homeDir: File) {
         }
         Spacer(Modifier.height(12.dp))
 
-        when (selected) {
-            ConfigTab.Users -> UsersConfig(homeDir, config, ::saveConfig, { message = it })
-            ConfigTab.Services -> ServicesConfig(homeDir, config, ::saveConfig, { message = it })
-            ConfigTab.Models -> ModelsConfig(config, ::saveConfig, { message = it })
-            ConfigTab.Global -> GlobalConfig(config, ::saveConfig)
-            ConfigTab.Json -> JsonConfig(configFile, configText, { configText = it }, { reload() }, { message = it })
+        when {
+            selected == ConfigTab.Json -> JsonConfig(draft ?: savedText, { draft = it }, ::reload, ::saveConfig, { message = it })
+            config == null -> Text("配置文件读取或解析失败，请在 JSON 页修正或重载配置。", color = Muted)
+            selected == ConfigTab.Users -> UsersConfig(homeDir, config, ::saveConfig, { message = it })
+            selected == ConfigTab.Services -> ServicesConfig(homeDir, config, ::saveConfig, { message = it })
+            selected == ConfigTab.Models -> ModelsConfig(config, ::saveConfig, { message = it })
+            selected == ConfigTab.Global -> GlobalConfig(config, ::saveConfig)
         }
     }
 }
@@ -490,12 +496,7 @@ private fun UsersConfig(
                 {
                     state.user?.optString("name")?.let { deleteUserCookieFiles(homeDir, it) }
                     val next = JSONObject(config.toString())
-                    val src = next.getJSONObject("yuketang").getJSONArray("users")
-                    val dst = JSONArray()
-                    for (i in 0 until src.length()) {
-                        if (i != state.index) dst.put(src.get(i))
-                    }
-                    next.getJSONObject("yuketang").put("users", dst)
+                    next.getJSONObject("yuketang").getJSONArray("users").remove(state.index)
                     save(next, "账号已删除")
                     dialogState = null
                 }
@@ -550,7 +551,11 @@ private fun ServicesConfig(
                     array.put(service)
                     save(next, "通知服务已新增")
                 } else {
-                    state.service?.optString("name")?.takeIf { it != name }?.let { deleteServiceTokenFiles(homeDir, it) }
+                    val oldName = array.getJSONObject(state.index).optString("name")
+                    if (oldName != name) {
+                        updateServiceBindings(next, oldName, name)
+                        deleteServiceTokenFiles(homeDir, oldName)
+                    }
                     array.put(state.index, service)
                     save(next, "通知服务已保存")
                 }
@@ -558,12 +563,12 @@ private fun ServicesConfig(
             },
             onDelete = if (state.index == null) null else {
                 {
-                    state.service?.optString("name")?.let { deleteServiceTokenFiles(homeDir, it) }
                     val next = JSONObject(config.toString())
-                    val src = next.getJSONObject("send").getJSONArray("services")
-                    val dst = JSONArray()
-                    for (i in 0 until src.length()) if (i != state.index) dst.put(src.get(i))
-                    next.getJSONObject("send").put("services", dst)
+                    val array = next.getJSONObject("send").getJSONArray("services")
+                    val oldName = array.getJSONObject(state.index).optString("name")
+                    array.remove(state.index)
+                    updateServiceBindings(next, oldName)
+                    deleteServiceTokenFiles(homeDir, oldName)
                     save(next, "通知服务已删除")
                     dialogState = null
                 }
@@ -617,10 +622,7 @@ private fun ModelsConfig(
             onDelete = if (state.index == null) null else {
                 {
                     val next = JSONObject(config.toString())
-                    val src = next.getJSONObject("llm").getJSONArray("models")
-                    val dst = JSONArray()
-                    for (i in 0 until src.length()) if (i != state.index) dst.put(src.get(i))
-                    next.getJSONObject("llm").put("models", dst)
+                    next.getJSONObject("llm").getJSONArray("models").remove(state.index)
                     save(next, "模型已删除")
                     dialogState = null
                 }
@@ -686,17 +688,17 @@ private fun GlobalConfig(config: JSONObject, save: (JSONObject, String) -> Unit)
 
 @Composable
 private fun JsonConfig(
-    configFile: File,
     text: String,
     onTextChange: (String) -> Unit,
     onReload: () -> Unit,
+    save: (JSONObject, String) -> Unit,
     onMessage: (String) -> Unit,
 ) {
     val context = LocalContext.current
     var editing by remember { mutableStateOf(false) }
     Column(modifier = Modifier.fillMaxSize()) {
         Text("高级 JSON 编辑", color = Ink, fontWeight = FontWeight.Bold)
-        Text("表单无法覆盖的字段可在这里兜底修改", color = Muted, fontSize = 13.sp)
+        Text("重载或保存其他表单会丢弃未保存的 JSON 草稿。", color = Muted, fontSize = 13.sp)
         Spacer(Modifier.height(10.dp))
         Box(
             modifier = Modifier
@@ -736,14 +738,10 @@ private fun JsonConfig(
             Button(
                 onClick = {
                     try {
-                        val obj = JSONObject(text)
-                        ensureConfigDefaults(obj)
-                        configFile.writeText(obj.toString(2) + "\n", Charsets.UTF_8)
-                        onTextChange(obj.toString(2))
+                        save(parseConfig(text), "JSON 已保存")
                         editing = false
-                        onMessage("JSON 已保存")
                     } catch (e: Exception) {
-                        onMessage("JSON 格式错误：${e.message}")
+                        onMessage("JSON 保存失败：${e.message}")
                     }
                 },
                 modifier = Modifier.weight(1f),
@@ -855,7 +853,7 @@ private fun FilesScreen(homeDir: File) {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedButton(
                     onClick = {
-                        currentDir = if (currentDir.parentFile != null && currentDir != rootDir) currentDir.parentFile else rootDir
+                        if (currentDir != rootDir) currentDir = currentDir.parentFile ?: rootDir
                     },
                     enabled = currentDir != rootDir,
                     modifier = Modifier.weight(1f),
@@ -1149,22 +1147,23 @@ private fun UserDialog(
     val other = initialUser?.optJSONObject("other") ?: JSONObject()
     var name by remember(initialUser?.toString()) { mutableStateOf(initialUser?.optString("name", "") ?: "") }
     var domain by remember(initialUser?.toString()) { mutableStateOf(initialUser?.optString("domain", "www.yuketang.cn") ?: "www.yuketang.cn") }
-    var enabled by remember(initialUser?.toString()) { mutableStateOf(initialUser?.optBoolean("enabled", true) ?: true) }
+    var enabled by remember(initialUser?.toString()) { mutableStateOf(initialUser?.optBoolean("enabled") ?: false) }
     val lessonWhiteItems = remember(initialUser?.toString()) { lesson.optJSONArray("classroomWhiteList").toMutableStringList() }
     val lessonBlackItems = remember(initialUser?.toString()) { lesson.optJSONArray("classroomBlackList").toMutableStringList() }
     val lessonStartTimeItems = remember(initialUser?.toString()) { lesson.optJSONObject("classroomStartTimeDict").toMutableScheduleList() }
-    var lessonLlm by remember(initialUser?.toString()) { mutableStateOf(lesson.optBoolean("llm", true)) }
-    var lessonAn by remember(initialUser?.toString()) { mutableStateOf(lesson.optBoolean("an", false)) }
-    var lessonLocation by remember(initialUser?.toString()) { mutableStateOf(lesson.optBoolean("locationCheckin", false)) }
-    var lessonAutoRead by remember(initialUser?.toString()) { mutableStateOf(lesson.optBoolean("autoReadAnnouncements", false)) }
-    var lessonPpt by remember(initialUser?.toString()) { mutableStateOf(lesson.optBoolean("ppt", true)) }
-    var lessonSi by remember(initialUser?.toString()) { mutableStateOf(lesson.optBoolean("si", true)) }
+    var lessonUseAI by remember(initialUser?.toString()) { mutableStateOf(lesson.optBoolean("useAI")) }
+    var lessonAutoSubmit by remember(initialUser?.toString()) { mutableStateOf(lesson.optBoolean("autoSubmitAnswers")) }
+    var autoLocationCheckin by remember(initialUser?.toString()) { mutableStateOf(lesson.optBoolean("autoLocationCheckin")) }
+    var lessonAutoRead by remember(initialUser?.toString()) { mutableStateOf(lesson.optBoolean("autoReadAnnouncements")) }
+    var autoOnlineLearning by remember(initialUser?.toString()) { mutableStateOf(lesson.optBoolean("autoOnlineLearning")) }
+    var sendSlides by remember(initialUser?.toString()) { mutableStateOf(lesson.optBoolean("sendSlides")) }
+    var notifySlideChanges by remember(initialUser?.toString()) { mutableStateOf(lesson.optBoolean("notifySlideChanges")) }
     val examWhiteItems = remember(initialUser?.toString()) { exam.optJSONArray("classroomWhiteList").toMutableStringList() }
-    var examLlm by remember(initialUser?.toString()) { mutableStateOf(exam.optBoolean("llm", false)) }
-    var examAn by remember(initialUser?.toString()) { mutableStateOf(exam.optBoolean("an", false)) }
-    var examPaper by remember(initialUser?.toString()) { mutableStateOf(exam.optBoolean("paper", false)) }
-    var isMaster by remember(initialUser?.toString()) { mutableStateOf(exam.optBoolean("isMaster", false)) }
-    var isSlave by remember(initialUser?.toString()) { mutableStateOf(exam.optBoolean("isSlave", false)) }
+    var examUseAI by remember(initialUser?.toString()) { mutableStateOf(exam.optBoolean("useAI")) }
+    var examAutoSubmit by remember(initialUser?.toString()) { mutableStateOf(exam.optBoolean("autoSubmitAnswers")) }
+    var sendPaper by remember(initialUser?.toString()) { mutableStateOf(exam.optBoolean("sendPaper")) }
+    var isMaster by remember(initialUser?.toString()) { mutableStateOf(exam.optBoolean("isMaster")) }
+    var isSlave by remember(initialUser?.toString()) { mutableStateOf(exam.optBoolean("isSlave")) }
     var xAccessToken by remember(initialUser?.toString()) { mutableStateOf(exam.optString("x_access_token", "")) }
     val otherCodeItems = remember(initialUser?.toString()) { other.optJSONArray("classroomCodeList").toMutableStringList() }
     var selectedServices by remember(initialUser?.toString()) {
@@ -1195,17 +1194,18 @@ private fun UserDialog(
                         .put("classroomWhiteList", lessonWhiteItems.toJsonArray())
                         .put("classroomBlackList", lessonBlackItems.toJsonArray())
                         .put("classroomStartTimeDict", lessonStartTimeItems.toJsonObject())
-                        .put("locationCheckin", lessonLocation)
+                        .put("autoLocationCheckin", autoLocationCheckin)
                         .put("autoReadAnnouncements", lessonAutoRead)
-                        .put("llm", lessonLlm)
-                        .put("an", lessonAn)
-                        .put("ppt", lessonPpt)
-                        .put("si", lessonSi))
+                        .put("autoOnlineLearning", autoOnlineLearning)
+                        .put("useAI", lessonUseAI)
+                        .put("autoSubmitAnswers", lessonAutoSubmit)
+                        .put("sendSlides", sendSlides)
+                        .put("notifySlideChanges", notifySlideChanges))
                     .put("exam", JSONObject()
                         .put("classroomWhiteList", examWhiteItems.toJsonArray())
-                        .put("llm", examLlm)
-                        .put("an", examAn)
-                        .put("paper", examPaper)
+                        .put("useAI", examUseAI)
+                        .put("autoSubmitAnswers", examAutoSubmit)
+                        .put("sendPaper", sendPaper)
                         .put("isMaster", isMaster)
                         .put("isSlave", isSlave)
                         .put("x_access_token", xAccessToken))
@@ -1223,19 +1223,20 @@ private fun UserDialog(
         ListEditor("班级白名单", lessonWhiteItems)
         ListEditor("班级黑名单", lessonBlackItems)
         ScheduleEditor("上课时间", lessonStartTimeItems)
-        SwitchRow("课程启用 LLM", lessonLlm) { lessonLlm = it }
-        SwitchRow("课程自动答题", lessonAn) { lessonAn = it }
-        SwitchRow("自动位置签到", lessonLocation) { lessonLocation = it }
+        SwitchRow("使用 AI 生成答案", lessonUseAI) { lessonUseAI = it }
+        SwitchRow("自动提交答案", lessonAutoSubmit) { lessonAutoSubmit = it }
+        SwitchRow("自动位置签到", autoLocationCheckin) { autoLocationCheckin = it }
         SwitchRow("自动已读公告", lessonAutoRead) { lessonAutoRead = it }
-        SwitchRow("下载 PPT", lessonPpt) { lessonPpt = it }
-        SwitchRow("推送当前页", lessonSi) { lessonSi = it }
+        SwitchRow("自动线上学习", autoOnlineLearning) { autoOnlineLearning = it }
+        SwitchRow("推送课件 PDF", sendSlides) { sendSlides = it }
+        SwitchRow("实时推送课件页码", notifySlideChanges) { notifySlideChanges = it }
         HorizontalDivider()
         Text("考试配置", fontWeight = FontWeight.Bold, color = Ink)
         ListEditor("班级白名单", examWhiteItems)
         FormField("x_access_token", xAccessToken) { xAccessToken = it }
-        SwitchRow("考试启用 LLM", examLlm) { examLlm = it }
-        SwitchRow("考试自动答题", examAn) { examAn = it }
-        SwitchRow("保存试卷", examPaper) { examPaper = it }
+        SwitchRow("使用 AI 生成答案", examUseAI) { examUseAI = it }
+        SwitchRow("自动保存答案（不交卷）", examAutoSubmit) { examAutoSubmit = it }
+        SwitchRow("推送试卷 PDF", sendPaper) { sendPaper = it }
         SwitchRow("主控模式", isMaster) { isMaster = it }
         SwitchRow("从属模式", isSlave) { isSlave = it }
         HorizontalDivider()
@@ -1299,9 +1300,11 @@ private fun ServiceDialog(
     onDelete: (() -> Unit)? = null,
 ) {
     val initialServiceType = initialService?.optString("type", "dingtalk") ?: "dingtalk"
+    val template = remember(initialServiceType) { defaultServiceTemplate(initialServiceType) }
+    val serviceConfig = initialService ?: template
     var type by remember(initialService?.toString()) { mutableStateOf(initialServiceType) }
     var name by remember(initialService?.toString()) { mutableStateOf(initialService?.optString("name", initialServiceType) ?: initialServiceType) }
-    var enabled by remember(initialService?.toString()) { mutableStateOf(initialService?.optBoolean("enabled", true) ?: true) }
+    var enabled by remember(initialService?.toString()) { mutableStateOf(serviceConfig.optBoolean("enabled")) }
     var touser by remember(initialService?.toString()) { mutableStateOf(initialService?.optString("touser", "@all") ?: "@all") }
     var agentId by remember(initialService?.toString()) { mutableStateOf(initialService?.optString("agentId", "") ?: "") }
     var secret by remember(initialService?.toString()) { mutableStateOf(initialService?.optString("secret", "") ?: "") }
@@ -1312,8 +1315,8 @@ private fun ServiceDialog(
     var openConversationId by remember(initialService?.toString()) { mutableStateOf(initialService?.optString("openConversationId", "") ?: "") }
     var appId by remember(initialService?.toString()) { mutableStateOf(initialService?.optString("appId", "") ?: "") }
     var openId by remember(initialService?.toString()) { mutableStateOf(initialService?.optString("openId", "") ?: "") }
-    var msgLimit by remember(initialService?.toString()) { mutableStateOf((initialService?.optInt("msgLimit") ?: defaultServiceTemplate(initialServiceType).optInt("msgLimit")).toString()) }
-    var dataLimit by remember(initialService?.toString()) { mutableStateOf((initialService?.optLong("dataLimit") ?: defaultServiceTemplate(initialServiceType).optLong("dataLimit")).toString()) }
+    var msgLimit by remember(initialService?.toString()) { mutableStateOf(serviceConfig.optInt("msgLimit", template.optInt("msgLimit")).toString()) }
+    var dataLimit by remember(initialService?.toString()) { mutableStateOf(serviceConfig.optLong("dataLimit", template.optLong("dataLimit")).toString()) }
 
     fun applyTemplate(newType: String) {
         val t = defaultServiceTemplate(newType)
@@ -1377,15 +1380,17 @@ private fun ModelDialog(
     onDelete: (() -> Unit)? = null,
 ) {
     val initialModelType = initialModel?.optString("type", "openai") ?: "openai"
+    val template = remember(initialModelType) { defaultModelTemplate(initialModelType) }
+    val modelConfig = initialModel ?: template
     var type by remember(initialModel?.toString()) { mutableStateOf(initialModelType) }
-    var name by remember(initialModel?.toString()) { mutableStateOf(initialModel?.optString("name", defaultModelTemplate(initialModelType).optString("name")) ?: defaultModelTemplate(initialModelType).optString("name")) }
-    var enabled by remember(initialModel?.toString()) { mutableStateOf(initialModel?.optBoolean("enabled", initialModelType != "compatible") ?: (initialModelType != "compatible")) }
+    var name by remember(initialModel?.toString()) { mutableStateOf(modelConfig.optString("name", template.optString("name"))) }
+    var enabled by remember(initialModel?.toString()) { mutableStateOf(modelConfig.optBoolean("enabled")) }
     var apiKey by remember(initialModel?.toString()) { mutableStateOf(initialModel?.optString("apiKey", "") ?: "") }
     var baseURL by remember(initialModel?.toString()) { mutableStateOf(initialModel?.optString("baseURL", "") ?: "") }
-    var model by remember(initialModel?.toString()) { mutableStateOf(initialModel?.optString("model", defaultModelTemplate(initialModelType).optString("model")) ?: defaultModelTemplate(initialModelType).optString("model")) }
+    var model by remember(initialModel?.toString()) { mutableStateOf(modelConfig.optString("model", template.optString("model"))) }
     var prompt by remember(initialModel?.toString()) { mutableStateOf(initialModel?.optString("prompt", "You are a helpful assistant.") ?: "You are a helpful assistant.") }
-    var temperature by remember(initialModel?.toString()) { mutableStateOf((initialModel?.optDouble("temperature") ?: defaultModelTemplate(initialModelType).optDouble("temperature", 1.0)).toString()) }
-    var score by remember(initialModel?.toString()) { mutableStateOf((initialModel?.optInt("score") ?: defaultModelTemplate(initialModelType).optInt("score", 100)).toString()) }
+    var temperature by remember(initialModel?.toString()) { mutableStateOf(modelConfig.optDouble("temperature", template.optDouble("temperature")).toString()) }
+    var score by remember(initialModel?.toString()) { mutableStateOf(modelConfig.optInt("score", template.optInt("score")).toString()) }
     var accountId by remember(initialModel?.toString()) { mutableStateOf(initialModel?.optString("accountId", "") ?: "") }
     var apiToken by remember(initialModel?.toString()) { mutableStateOf(initialModel?.optString("apiToken", "") ?: "") }
     var accessToken by remember(initialModel?.toString()) { mutableStateOf(initialModel?.optString("accessToken", "") ?: "") }
@@ -1579,28 +1584,40 @@ private fun statusColor(state: String): Color = when (state) {
 private fun readJson(file: File): JSONObject = runCatching { JSONObject(readText(file, "{}")) }.getOrElse { JSONObject() }
 
 private fun countEnabledUsers(configFile: File): Int = runCatching {
-    val users = JSONObject(readText(configFile, DEFAULT_CONFIG)).getJSONObject("yuketang").getJSONArray("users")
+    val users = JSONObject(configFile.readText()).getJSONObject("yuketang").getJSONArray("users")
     var count = 0
     for (i in 0 until users.length()) if (users.getJSONObject(i).optBoolean("enabled")) count += 1
     count
 }.getOrDefault(0)
 
-private fun ensureConfigDefaults(config: JSONObject) {
-    val ykt = config.optJSONObject("yuketang") ?: JSONObject().also { config.put("yuketang", it) }
-    if (!ykt.has("users")) ykt.put("users", JSONArray())
-    if (!ykt.has("timeout")) ykt.put("timeout", 30)
-    val send = config.optJSONObject("send") ?: JSONObject().also { config.put("send", it) }
-    if (!send.has("services")) send.put("services", JSONArray())
-    if (!send.has("threads")) send.put("threads", 5)
-    if (!send.has("timeout")) send.put("timeout", 30)
-    val llm = config.optJSONObject("llm") ?: JSONObject().also { config.put("llm", it) }
-    if (!llm.has("models")) llm.put("models", JSONArray())
-    if (!llm.has("threads")) llm.put("threads", 5)
-    if (!llm.has("timeout")) llm.put("timeout", 300)
-    val util = config.optJSONObject("util") ?: JSONObject().also { config.put("util", it) }
-    if (!util.has("threads")) util.put("threads", 10)
-    if (!util.has("timeout")) util.put("timeout", 30)
-    if (!util.has("timezone")) util.put("timezone", "Asia/Shanghai")
+private fun parseConfig(text: String): JSONObject {
+    val config = JSONObject(text)
+    val defaults = JSONObject(DEFAULT_CONFIG)
+    for (key in defaults.keys()) {
+        val section = if (config.has(key)) config.getJSONObject(key) else JSONObject().also { config.put(key, it) }
+        val fields = defaults.getJSONObject(key)
+        for (name in fields.keys()) {
+            val value = fields.get(name)
+            if (value is JSONArray) {
+                // 缺少列表时保持为空，避免恢复已删除的示例账号或模型。
+                if (!section.has(name)) section.put(name, JSONArray())
+                section.getJSONArray(name)
+            } else if (!section.has(name)) section.put(name, value)
+        }
+    }
+    return config
+}
+
+private fun updateServiceBindings(config: JSONObject, oldName: String, newName: String? = null) {
+    val users = config.getJSONObject("yuketang").getJSONArray("users")
+    for (i in 0 until users.length()) {
+        val user = users.getJSONObject(i)
+        val services = user.optJSONArray("services") ?: continue
+        val names = (0 until services.length()).map { services.getString(it) }
+        if (oldName !in names) continue
+        val updated = names.mapNotNull { if (it == oldName) newName else it }.distinct()
+        user.put("services", JSONArray(updated))
+    }
 }
 
 private fun normalizeName(name: String): String {
@@ -1622,12 +1639,6 @@ private fun JSONArray.joinText(): String {
     val values = mutableListOf<String>()
     for (i in 0 until length()) values.add(optString(i))
     return values.joinToString("、")
-}
-
-private fun JSONArray.joinComma(): String {
-    val values = mutableListOf<String>()
-    for (i in 0 until length()) values.add(optString(i))
-    return values.joinToString(",")
 }
 
 private fun buildUserSubtitle(user: JSONObject): String {
@@ -1726,7 +1737,7 @@ private data class ModelDialogState(
 private fun defaultServiceTemplate(type: String): JSONObject = when (type) {
     "wechat" -> JSONObject()
         .put("name", "wechat")
-        .put("enabled", true)
+        .put("enabled", false)
         .put("type", "wechat")
         .put("touser", "@all")
         .put("agentId", "")
@@ -1736,7 +1747,7 @@ private fun defaultServiceTemplate(type: String): JSONObject = when (type) {
         .put("dataLimit", 20971520)
     "feishu" -> JSONObject()
         .put("name", "feishu")
-        .put("enabled", true)
+        .put("enabled", false)
         .put("type", "feishu")
         .put("appId", "")
         .put("appSecret", "")
@@ -1745,7 +1756,7 @@ private fun defaultServiceTemplate(type: String): JSONObject = when (type) {
         .put("dataLimit", 31457280)
     else -> JSONObject()
         .put("name", "dingtalk")
-        .put("enabled", true)
+        .put("enabled", false)
         .put("type", "dingtalk")
         .put("appKey", "")
         .put("appSecret", "")
@@ -1782,14 +1793,14 @@ private fun defaultModelTemplate(type: String): JSONObject = when (type) {
     "tencent" -> commonModelTemplate("tencent-kimi-k3", "tencent", "kimi-k3", 1.0)
     "cohere" -> commonModelTemplate("cohere-command-a-plus-05-2026", "cohere", "command-a-plus-05-2026", 0.2)
     "compatible" -> commonModelTemplate("custom-compatible", "compatible", "", 0.2)
-        .put("enabled", false).put("baseURL", "")
-    else -> commonModelTemplate("openai-gpt-6-astra", "openai", "gpt-6-astra", 1.0)
+        .put("baseURL", "")
+    else -> commonModelTemplate("openai-gpt-6.2-sol", "openai", "gpt-6.2-sol", 1.0)
 }
 
 private fun commonModelTemplate(name: String, type: String, model: String, temperature: Double): JSONObject =
     JSONObject()
         .put("name", name)
-        .put("enabled", true)
+        .put("enabled", false)
         .put("type", type)
         .put("apiKey", "")
         .put("model", model)
@@ -1810,19 +1821,6 @@ private fun serviceTypeLabel(type: String): String = when (type) {
     "dingtalk" -> "钉钉"
     "feishu" -> "飞书"
     else -> type
-}
-
-private fun String.toJsonArray(): JSONArray {
-    val arr = JSONArray()
-    split(",", "，", "\n").map { it.trim() }.filter { it.isNotBlank() }.forEach { arr.put(it) }
-    return arr
-}
-
-private fun String.toJsonObject(): JSONObject {
-    return runCatching {
-        val text = trim()
-        if (text.isBlank()) JSONObject() else JSONObject(text)
-    }.getOrElse { JSONObject() }
 }
 
 private fun sanitizeForFileName(name: String): String {
@@ -2220,27 +2218,3 @@ private data class WeekTimeEntry(
     val weekDay: String,
     val time: String,
 )
-
-private const val DEFAULT_CONFIG = """
-{
-  "yuketang": {
-    "users": [],
-    "timeout": 30
-  },
-  "send": {
-    "services": [],
-    "threads": 5,
-    "timeout": 30
-  },
-  "llm": {
-    "models": [],
-    "threads": 5,
-    "timeout": 300
-  },
-  "util": {
-    "threads": 10,
-    "timeout": 30,
-    "timezone": "Asia/Shanghai"
-  }
-}
-"""
